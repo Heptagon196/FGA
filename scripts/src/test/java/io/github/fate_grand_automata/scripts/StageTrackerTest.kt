@@ -32,8 +32,8 @@ class StageTrackerTest {
             }
             every { raw.threshold(0.67) } returns filtered
             every { current.threshold(0.67) } returns currentFiltered
-            every { filtered.findMatches(currentFiltered, 0.81) } answers {
-                if (matches) sequenceOf(Match(region, 1.0)) else emptySequence()
+            every { filtered.findBestMatch(currentFiltered, 0.81) } answers {
+                if (matches) Match(region, 1.0) else null
             }
             tracker = StageTracker(api, state)
         }
@@ -72,7 +72,7 @@ class StageTrackerTest {
         f.tracker.checkCurrentStage()
         assertEquals(0, f.state.stage)
         assertSame(f.filtered, f.state.stageCountSnapshot)
-        verify(exactly = 1) { f.filtered.findMatches(f.currentFiltered, 0.81) }
+        verify(exactly = 1) { f.filtered.findBestMatch(f.currentFiltered, 0.81) }
         verify(exactly = 1) { f.raw.close() }
         verify(exactly = 1) { f.current.close() }
         verify(exactly = 1) { f.currentFiltered.close() }

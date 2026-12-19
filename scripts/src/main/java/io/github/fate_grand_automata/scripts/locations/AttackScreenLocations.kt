@@ -8,9 +8,8 @@ import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 
 @ScriptScope
-class AttackScreenLocations @Inject constructor(
-    scriptAreaTransforms: IScriptAreaTransforms
-) : IScriptAreaTransforms by scriptAreaTransforms {
+class AttackScreenLocations @Inject constructor(scriptAreaTransforms: IScriptAreaTransforms) :
+    IScriptAreaTransforms by scriptAreaTransforms {
     private fun clickLocation(card: CommandCard.Face) = when (card) {
         CommandCard.Face.A -> -980
         CommandCard.Face.B -> -530
@@ -53,8 +52,13 @@ class AttackScreenLocations @Inject constructor(
         CommandCard.Face.E -> 880
     }.let { x -> Region(x - 100, 700, 500, 400) + faceCardDeltaY }.xFromCenter()
 
-    fun supportCheckRegion(card: CommandCard.Face) =
-        affinityRegion(card) + Location(-50, 100)
+    fun servantNPMatchRegion(card: CommandCard.NP) = when (card) {
+        CommandCard.NP.A -> -620
+        CommandCard.NP.B -> -150
+        CommandCard.NP.C -> 324
+    }.let { x -> Region(x - 50, 100, 400, 400) + faceCardDeltaY }.xFromCenter()
+
+    fun supportCheckRegion(card: CommandCard.Face) = affinityRegion(card) + Location(-50, 100)
 
     fun selectedCardRegion(card: CommandCard.Face) =
         typeRegion(card).copy(y = 900 + faceCardDeltaY.y, height = 280)
@@ -62,8 +66,12 @@ class AttackScreenLocations @Inject constructor(
     val selectionBackRegion get() = Region(backClick.x - 110, backClick.y - 55, 220, 100)
 
     val backClick =
-        (if (isWide)
-            Location(-325, 1310)
-        else Location(-160, 1370))
+        (
+            if (isWide) {
+                Location(-325, 1310)
+            } else {
+                Location(-160, 1370)
+            }
+            )
             .xFromRight()
 }

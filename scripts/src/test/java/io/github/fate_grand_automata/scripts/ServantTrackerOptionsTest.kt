@@ -2,6 +2,7 @@ package io.github.fate_grand_automata.scripts
 
 import io.github.fate_grand_automata.scripts.models.*
 import io.github.fate_grand_automata.scripts.modules.ServantTracker
+import io.github.fate_grand_automata.scripts.prefs.IBattleConfig
 import io.github.lib_automata.*
 import io.mockk.*
 import kotlin.test.*
@@ -9,6 +10,7 @@ import kotlin.test.*
 class ServantTrackerOptionsTest {
     private class Fixture(skip: Boolean = false, ownSupport: Boolean = false) {
         val api = mockk<IFgoAutomataApi>(relaxed = true)
+        val battleConfig = mockk<IBattleConfig>(relaxed = true)
         val exist = mockk<Pattern>()
         val support = mockk<Pattern>()
         val cardSupport = mockk<Pattern>()
@@ -35,6 +37,7 @@ class ServantTrackerOptionsTest {
             every { api.locations.battle.servantDetailsInfoClick } returns Location(1, 1)
             every { api.locations.battle.extraInfoWindowCloseClick } returns Location(2, 2)
             every { api.locations.battle.servantDetailsFaceCardRegion } returns Region(10, 200, 20, 20)
+            every { api.locations.battle.servantNpCardTypeRegion } returns Region(40, 200, 20, 20)
             for (card in CommandCard.Face.list) {
                 every { api.locations.attack.supportCheckRegion(card) } returns Region(card.index * 100, 300, 20, 20)
                 every { api.locations.attack.servantMatchRegion(card) } returns Region(card.index * 100, 400, 20, 20)
@@ -57,16 +60,16 @@ class ServantTrackerOptionsTest {
                 every { any<Location>().click(any()) } answers { clicks += firstArg<Location>() }
                 every { any<Region>().find(any<Pattern>(), any()) } answers { Match(firstArg(), 0.95) }
             }
-            tracker = ServantTracker(api)
+            tracker = ServantTracker(api, battleConfig)
         }
     }
 
-    @Test fun normalSupportUsesSupportCardMarksWithoutOpeningPortraitDialog() {
+    @Test fun normalSupportUsesSupportCardMarksForFaceCards() {
         val f = Fixture()
         f.tracker.beginTurn()
         assertEquals(mapOf<FieldSlot, TeamSlot>(FieldSlot.A to TeamSlot.A), f.tracker.deployed)
-        assertTrue(f.clicks.isEmpty())
-        assertEquals(4, f.crops.size)
+        assertEquals(listOf(Location(100, 70), Location(1, 1), Location(2, 2)), f.clicks)
+        assertEquals(6, f.crops.size)
         assertEquals(mapOf<TeamSlot, Collection<CommandCard.Face>>(TeamSlot.A to setOf(CommandCard.Face.A)), f.tracker.faceCardsGroupedByServant())
         f.tracker.close()
     }
@@ -99,7 +102,7 @@ class ServantTrackerOptionsTest {
         f.tracker.nextRun()
         f.sameServant = false
         f.tracker.beginTurn()
-        assertEquals(8, f.crops.size)
+        assertEquals(12, f.crops.size)
         previous.forEach { verify(exactly = 1) { it.close() } }
         f.tracker.close()
         f.crops.forEach { (_, image) -> verify(exactly = 1) { image.close() } }

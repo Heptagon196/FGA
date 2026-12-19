@@ -81,8 +81,8 @@ class PreferredSupportExecutionTest {
         fun select(): SupportSelectionResult {
             val stars = SupportSelectionStarChecker(api)
             val grand = SupportSelectionGrandChecker(api)
-            return PreferredSupportSelection(prefs, api, finder, SupportFriendChecker(api),
-                ServantSelection(api, prefs, stars, grand), CESelection(api, prefs, stars, grand),
+            return PreferredSupportSelection(prefs, api, finder, SupportFriendChecker(api), grand,
+                ServantSelection(api, prefs, stars), CESelection(api, prefs, stars, grand),
                 FriendSelection(api)).select()
         }
     }

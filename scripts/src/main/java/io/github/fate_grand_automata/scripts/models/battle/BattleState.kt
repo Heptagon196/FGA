@@ -44,7 +44,7 @@ class BattleState @Inject constructor() : AutoCloseable {
             minTurnsPerRun = minOf(minTurnsPerRun, runState.totalTurns)
             averageTurnsPerRun = totalTurns / runs.toDouble()
 
-            close()
+            runState.close()
             runState = RunState()
         }
 
@@ -76,9 +76,5 @@ class BattleState @Inject constructor() : AutoCloseable {
 
     fun nextRun() = ++runs
 
-    override fun close() {
-        val snapshot = stageCountSnapshot
-        stageCountSnapshot = null
-        snapshot?.close()
-    }
+    override fun close() = runState.close()
 }

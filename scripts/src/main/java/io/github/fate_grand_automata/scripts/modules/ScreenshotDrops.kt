@@ -13,11 +13,12 @@ import kotlin.time.Duration.Companion.seconds
 class ScreenshotDrops @Inject constructor(
     api: IFgoAutomataApi,
     private val screenshotService: ScreenshotService,
-    private val storageProvider: IStorageProvider
+    private val storageProvider: IStorageProvider,
 ) : IFgoAutomataApi by api {
     fun screenshotDrops() {
-        if (!prefs.screenshotDrops)
+        if (!prefs.screenshotDrops) {
             return
+        }
 
         try {
             prefs.hidePlayButton = true
@@ -46,7 +47,9 @@ class ScreenshotDrops @Inject constructor(
                 if (i == 0 && images[Images.DropScrollbar] in locations.resultDropScrollbarRegion) {
                     // scroll to end
                     locations.resultDropScrollEndClick.click()
-                } else break
+                } else {
+                    break
+                }
             }
         } catch (error: Throwable) {
             // Ownership has not reached storage yet (capture, recognition or input failed).
@@ -59,8 +62,8 @@ class ScreenshotDrops @Inject constructor(
         storageProvider.dropScreenshot(drops)
     }
 
-    fun screenshotBond(){
-        if (!prefs.screenshotBond){
+    fun screenshotBond() {
+        if (!prefs.screenshotBond) {
             return
         }
 
@@ -68,11 +71,10 @@ class ScreenshotDrops @Inject constructor(
             try {
                 prefs.hidePlayButton = true
                 1.seconds.wait()
-                val pattern = screenshotService.takeScreenshot()
+                val pattern = screenshotService.takeScreenshot().copy()
 
                 storageProvider.dropBondScreenShot(pattern, server = prefs.gameServer)
-            }
-            finally {
+            } finally {
                 prefs.hidePlayButton = false
             }
         }
