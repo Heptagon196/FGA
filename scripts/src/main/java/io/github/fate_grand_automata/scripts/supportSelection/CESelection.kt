@@ -36,8 +36,9 @@ class CESelection @Inject constructor(
         if (isGrandServant(grandSearchRegion)) {
             val matched = ces
                 .flatMap { entry -> images.loadSupportPattern(SupportImageKind.CE, entry) }
-                .mapNotNull {
-                    grandSearchRegion.find(it)
+                .flatMap {
+                    // The same CE image can occupy both the normal and reward slots.
+                    grandSearchRegion.findAll(it)
                 }
                 .filter {
                     !supportPrefs.mlb || isGrandLimitBroken(it.region)

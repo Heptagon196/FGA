@@ -3,6 +3,10 @@ package io.github.fate_grand_automata.scripts
 import assertk.assertThat
 import assertk.assertions.isEqualTo
 import io.github.fate_grand_automata.scripts.enums.SupportClass
+import io.github.fate_grand_automata.scripts.enums.SupportSelectionModeEnum
+import io.github.fate_grand_automata.scripts.entrypoints.AutoBattle
+import io.github.fate_grand_automata.scripts.modules.Support
+import io.github.fate_grand_automata.scripts.modules.SupportModeDecider
 import io.github.fate_grand_automata.scripts.modules.ConnectionRetry
 import io.github.fate_grand_automata.scripts.modules.SupportClassPicker
 import io.github.fate_grand_automata.scripts.modules.SupportScreenRefresher
@@ -10,6 +14,8 @@ import io.github.fate_grand_automata.scripts.modules.SupportSelectionLoop
 import io.github.fate_grand_automata.scripts.prefs.ISupportPreferences
 import io.github.fate_grand_automata.scripts.prefs.ISupportPreferencesCommon
 import io.github.fate_grand_automata.scripts.supportSelection.SupportSelectionResult
+import io.github.fate_grand_automata.scripts.supportSelection.FirstSupportSelection
+import io.github.fate_grand_automata.scripts.supportSelection.PreferredSupportSelection
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
@@ -17,6 +23,8 @@ import io.mockk.mockk
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 class SupportSelectionTest {
     private val commonPrefs = object : ISupportPreferencesCommon {
@@ -36,6 +44,7 @@ class SupportSelectionTest {
         alsoCheckAll: Boolean = false,
         supportClass: SupportClass = SupportClass.None,
         needToRetry: Boolean = false,
+        maxUpdates: Int = commonPrefs.maxUpdates,
     ): Boolean {
         val screen = FakeSupportScreen()
         val supportPrefs = mockk<ISupportPreferences>()
@@ -49,7 +58,9 @@ class SupportSelectionTest {
 
         val loop = SupportSelectionLoop(
             screen,
-            commonPrefs,
+            object : ISupportPreferencesCommon by commonPrefs {
+                override val maxUpdates = maxUpdates
+            },
             SupportScreenRefresher(screen, messages, connectionRetry, classPicker),
             classPicker
         )
@@ -80,6 +91,99 @@ class SupportSelectionTest {
                 supportProvider = { SupportSelectionResult.Refresh }
             )
         )
+    }
+
+    @Test
+    fun `short support lists still respect the refresh limit`() {
+        assertFalse(
+            testSupportSelection(
+                setup = {
+                    it.state = FakeSupportScreen.State.SomeSupports
+                    it.onRefresh = { screen ->
+                        check(screen.refreshCount <= commonPrefs.maxUpdates) {
+                            "EarlyRefresh exceeded the configured refresh limit"
+                        }
+                        screen.state = FakeSupportScreen.State.SomeSupports
+                    }
+                },
+                verify = {
+                    assertThat(it.refreshCount).isEqualTo(commonPrefs.maxUpdates)
+                    assertThat(it.scrollOffset).isEqualTo(0)
+                },
+                supportProvider = { SupportSelectionResult.EarlyRefresh }
+            )
+        )
+    }
+
+    @Test
+    fun `zero refresh budget does not refresh any exhausted list`() {
+        for (result in listOf(SupportSelectionResult.EarlyRefresh, SupportSelectionResult.Refresh,
+            SupportSelectionResult.ScrollDown)) {
+            assertFalse(testSupportSelection(
+                setup = {
+                    it.state = FakeSupportScreen.State.SomeSupports
+                    it.onRefresh = { error("Zero budget must never refresh") }
+                },
+                verify = {
+                    assertThat(it.refreshCount).isEqualTo(0)
+                    assertThat(it.scrollOffset).isEqualTo(0)
+                },
+                supportProvider = { result },
+                maxUpdates = 0,
+            ))
+        }
+    }
+
+    @Test
+    fun `short list may succeed on the last allowed refresh`() {
+        assertTrue(testSupportSelection(
+            setup = {
+                it.state = FakeSupportScreen.State.SomeSupports
+                it.onRefresh = { screen -> screen.state = FakeSupportScreen.State.SomeSupports }
+            },
+            verify = { assertThat(it.refreshCount).isEqualTo(commonPrefs.maxUpdates) },
+            supportProvider = {
+                if (it.refreshCount == commonPrefs.maxUpdates) SupportSelectionResult.Done
+                else SupportSelectionResult.EarlyRefresh
+            },
+        ))
+    }
+
+    @Test
+    fun `exhausted short list reaches configured first or manual fallback`() {
+        for (fallback in listOf(SupportSelectionModeEnum.First, SupportSelectionModeEnum.Manual)) {
+            val screen = FakeSupportScreen { it.state = FakeSupportScreen.State.SomeSupports }
+            screen.state = FakeSupportScreen.State.SomeSupports
+            val prefs = mockk<ISupportPreferences>()
+            every { prefs.selectionMode } returns SupportSelectionModeEnum.Preferred
+            every { prefs.fallbackTo } returns fallback
+            every { prefs.alsoCheckAll } returns false
+            every { prefs.supportClass } returns SupportClass.None
+            val retry = mockk<ConnectionRetry>()
+            every { retry.needsToRetry() } returns false
+            val picker = SupportClassPicker(screen, prefs)
+            val loop = SupportSelectionLoop(screen, commonPrefs,
+                SupportScreenRefresher(screen, messages, retry, picker), picker)
+            val attempts = mutableListOf<String>()
+            val preferred = mockk<PreferredSupportSelection>()
+            every { preferred.select() } answers {
+                check(attempts.size <= commonPrefs.maxUpdates) { "Fallback was never reached" }
+                attempts += "preferred"
+                SupportSelectionResult.EarlyRefresh
+            }
+            val first = mockk<FirstSupportSelection>()
+            every { first.select() } answers { attempts += "first"; SupportSelectionResult.Done }
+            val support = Support(SupportModeDecider(first, preferred), loop, prefs)
+            if (fallback == SupportSelectionModeEnum.Manual) {
+                val exit = assertFailsWith<AutoBattle.BattleExitException> { support.selectSupport() }
+                assertEquals(AutoBattle.ExitReason.SupportSelectionManual, exit.reason)
+                assertEquals(List(4) { "preferred" }, attempts)
+            } else {
+                support.selectSupport()
+                assertEquals(List(4) { "preferred" } + "first", attempts)
+            }
+            assertEquals(3, screen.refreshCount)
+        }
     }
 
     @Test

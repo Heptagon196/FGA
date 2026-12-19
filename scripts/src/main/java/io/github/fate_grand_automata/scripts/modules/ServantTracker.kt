@@ -61,6 +61,7 @@ class ServantTracker @Inject constructor(
         checkImages.values.forEach { it.close() }
         faceCardImages.values.flatten().forEach { it.close() }
         checkImages.clear()
+        faceCardImages.clear()
     }
 
     private fun init(teamSlot: TeamSlot, slot: FieldSlot) {
@@ -77,7 +78,7 @@ class ServantTracker @Inject constructor(
             isSupport = isSupport(slot)
 
             if (teamSlot !in checkImages || isSupport) {
-                checkImages[teamSlot] = TeamSlotData(
+                checkImages.put(teamSlot, TeamSlotData(
                     checkImage = mutableListOf(
                         locations.battle.servantChangeCheckRegion(slot)
                             .getPattern("Servant $teamSlot")
@@ -86,7 +87,7 @@ class ServantTracker @Inject constructor(
                         locations.battle.imageRegion(it)
                             .getPattern("Servant $teamSlot S${index + 1}")
                     }
-                )
+                ))?.close()
             }
         }
 

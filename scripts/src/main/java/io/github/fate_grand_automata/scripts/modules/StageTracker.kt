@@ -53,13 +53,10 @@ class StageTracker @Inject constructor(
     private val stageCounterThreshold = 0.67
 
     private fun takeStageSnapshot() {
-        state.stageCountSnapshot =
-            locations.battle.master.stageCountRegion.getPattern("WAVE:${state.stage}")
-
-        if (prefs.stageCounterNew) {
-            // Extract white pixels from the image which gets rid of the background.
-            state.stageCountSnapshot =
-                state.stageCountSnapshot?.threshold(stageCounterThreshold)
-        }
+        val snapshot = locations.battle.master.stageCountRegion.getPattern("WAVE:${state.stage}")
+        state.stageCountSnapshot = if (prefs.stageCounterNew) {
+            // threshold creates an owned image; release the unfiltered crop even on failure.
+            snapshot.use { it.threshold(stageCounterThreshold) }
+        } else snapshot
     }
 }

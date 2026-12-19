@@ -56,6 +56,11 @@ class AttackScreenLocations @Inject constructor(
     fun supportCheckRegion(card: CommandCard.Face) =
         affinityRegion(card) + Location(-50, 100)
 
+    fun selectedCardRegion(card: CommandCard.Face) =
+        typeRegion(card).copy(y = 900 + faceCardDeltaY.y, height = 280)
+
+    val selectionBackRegion get() = Region(backClick.x - 110, backClick.y - 55, 220, 100)
+
     val backClick =
         (if (isWide)
             Location(-325, 1310)

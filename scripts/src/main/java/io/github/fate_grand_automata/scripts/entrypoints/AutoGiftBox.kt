@@ -56,7 +56,8 @@ class AutoGiftBox @Inject constructor(
         val receiveEnabledRegion = Region(1755 + xpOffsetX, 410, 290, 60)
         val receiveEnabledPattern = receiveEnabledRegion.getPattern()
         do {
-            val picked = iteration(checkRegion, scrollEndRegion)
+            val picked = iteration(checkRegion, scrollEndRegion,
+                prefs.maxGoldEmberTotalCount - totalSelected.pickedGoldEmbers)
             totalSelected += picked
 
             if (picked.pickedStacks > 0) {
@@ -82,7 +83,8 @@ class AutoGiftBox @Inject constructor(
 
     private fun iteration(
         checkRegion: Region,
-        scrollEndRegion: Region
+        scrollEndRegion: Region,
+        remainingGoldEmbers: Int
     ): IterationResult {
         var iterationResult = IterationResult(0, 0)
         var aroundEnd = false
@@ -96,7 +98,7 @@ class AutoGiftBox @Inject constructor(
                     aroundEnd = images[Images.GiftBoxScrollEnd] in scrollEndRegion
                 }
 
-                pickGifts(checkRegion)
+                pickGifts(checkRegion, remainingGoldEmbers - iterationResult.pickedGoldEmbers)
             }
 
             iterationResult += picked
@@ -121,14 +123,14 @@ class AutoGiftBox @Inject constructor(
             }
         } while (
             iterationResult.pickedStacks < maxClickCount &&
-            iterationResult.pickedGoldEmbers < prefs.maxGoldEmberTotalCount
+            iterationResult.pickedGoldEmbers < remainingGoldEmbers
         )
 
         return iterationResult
     }
 
     // Return number of selected gold cards
-    private fun pickGifts(checkRegion: Region): IterationResult {
+    private fun pickGifts(checkRegion: Region, remainingGoldEmbers: Int): IterationResult {
         var clickCount = 0
         var selectedGoldCards = 0
 
@@ -154,9 +156,12 @@ class AutoGiftBox @Inject constructor(
                         .lowercase()
                     val regex = Regex("""x ?(\d+)$""")
                     // extract the count if it was found in the text
-                    val count = regex.find(text)?.groupValues?.getOrNull(1)?.toInt()
+                    val count = regex.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
-                    if (count == null || count > prefs.maxGoldEmberStackSize) {
+                    // A stack cannot be partially claimed. Enforce the remaining
+                    // run budget before selecting it, across pages and batches.
+                    if (count == null || count <= 0 || count > prefs.maxGoldEmberStackSize ||
+                        count > remainingGoldEmbers - selectedGoldCards) {
                         continue
                     } else {
                         selectedGoldCards += count
@@ -166,7 +171,7 @@ class AutoGiftBox @Inject constructor(
                 gift.region.click()
                 clickCount++
 
-                if (selectedGoldCards > prefs.maxGoldEmberTotalCount) {
+                if (selectedGoldCards >= remainingGoldEmbers) {
                     break
                 }
             }

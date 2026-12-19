@@ -23,7 +23,8 @@ class Card @Inject constructor(
     private val parser: CardParser,
     private val priority: FaceCardPriority,
     private val braveChains: ApplyBraveChains,
-    private val battleConfig: IBattleConfig
+    private val battleConfig: IBattleConfig,
+    private val lastCardRecovery: LastFaceCardRecovery
 ) : IFgoAutomataApi by api {
 
     fun readCommandCards(): List<ParsedCard> = useSameSnapIn {
@@ -91,5 +92,6 @@ class Card @Inject constructor(
             .drop(npUsage.cardsBeforeNP)
             .also { messages.log(ScriptLog.ClickingCards(it)) }
             .forEach { caster.use(it) }
+        if (nps.isEmpty()) lastCardRecovery.recover(pickedCards)
     }
 }

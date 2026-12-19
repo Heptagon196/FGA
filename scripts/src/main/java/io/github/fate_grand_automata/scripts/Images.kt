@@ -2,6 +2,10 @@ package io.github.fate_grand_automata.scripts
 
 enum class Images(val path: String) {
     BattleScreen("battle.png"),
+    CardSelectionBack("card_selection_back.png"),
+    CardSelected("card_selected.png"),
+    CardSelectedFirst("card_selected_first.png"),
+    CardSelectedSecond("card_selected_second.png"),
     ServantExist("servant_exist.png"),
     TargetDanger("target_danger.png"),
     TargetServant("target_servant.png"),

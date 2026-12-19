@@ -82,10 +82,11 @@ class Locations @Inject constructor(
     }
 
     fun locate(boost: BoostItem.Enabled) = when (boost) {
-        BoostItem.Enabled.Skip -> Location(1652, 1304)
-        BoostItem.Enabled.BoostItem1 -> Location(1280, 418)
-        BoostItem.Enabled.BoostItem2 -> Location(1280, 726)
-        BoostItem.Enabled.BoostItem3 -> Location(1280, 1000)
+        // Horizontal values are center offsets, not absolute X in a 2560x1440 area.
+        BoostItem.Enabled.Skip -> Location(372, 1304)
+        BoostItem.Enabled.BoostItem1 -> Location(0, 418)
+        BoostItem.Enabled.BoostItem2 -> Location(0, 726)
+        BoostItem.Enabled.BoostItem3 -> Location(0, 1000)
     }.xFromCenter()
 
     val selectedPartyRegion = Region(-370, 62, 740, 72).xFromCenter()

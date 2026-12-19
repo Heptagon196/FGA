@@ -19,22 +19,41 @@ class ScreenshotDrops @Inject constructor(
         if (!prefs.screenshotDrops)
             return
 
+        try {
+            prefs.hidePlayButton = true
+            1.seconds.wait()
+            captureDrops()
+        } finally {
+            prefs.hidePlayButton = false
+        }
+    }
+
+    private fun captureDrops() {
         val drops = mutableListOf<Pattern>()
 
-        for (i in 0..1) {
-            useColor {
-                if (prefs.screenshotDropsUnmodified) {
-                    drops.add(screenshotService.takeScreenshot())
-                } else {
-                    drops.add(locations.scriptArea.getPattern())
+        try {
+            for (i in 0..1) {
+                useColor {
+                    if (prefs.screenshotDropsUnmodified) {
+                        // The capture service lends this frame only until its next capture.
+                        drops.add(screenshotService.takeScreenshot().copy())
+                    } else {
+                        drops.add(locations.scriptArea.getPattern())
+                    }
                 }
-            }
 
-            // check if we need to scroll to see more drops
-            if (i == 0 && images[Images.DropScrollbar] in locations.resultDropScrollbarRegion) {
-                // scroll to end
-                locations.resultDropScrollEndClick.click()
-            } else break
+                // check if we need to scroll to see more drops
+                if (i == 0 && images[Images.DropScrollbar] in locations.resultDropScrollbarRegion) {
+                    // scroll to end
+                    locations.resultDropScrollEndClick.click()
+                } else break
+            }
+        } catch (error: Throwable) {
+            // Ownership has not reached storage yet (capture, recognition or input failed).
+            drops.forEach { image ->
+                runCatching { image.close() }.exceptionOrNull()?.let(error::addSuppressed)
+            }
+            throw error
         }
 
         storageProvider.dropScreenshot(drops)
