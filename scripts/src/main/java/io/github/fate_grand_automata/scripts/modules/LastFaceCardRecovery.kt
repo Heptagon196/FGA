@@ -24,9 +24,11 @@ internal fun recoverLastFaceCard(pending: () -> Boolean, retry: () -> Unit, sett
 @ScriptScope
 class LastFaceCardRecovery @Inject constructor(api: IFgoAutomataApi) : IFgoAutomataApi by api {
     fun recover(cards: List<CommandCard.Face>) {
-        // These templates have been measured against CN captures. Do not fall back
-        // to unrelated English templates for other servers.
-        if (prefs.gameServer != GameServer.Cn || cards.size != 3 || cards.distinct().size != 3) return
+        // Only run when server-specific card-selection templates exist for the active server;
+        // never fall back to unrelated En templates when a server lacks calibrated templates.
+        if (cards.size != 3 || cards.distinct().size != 3) return
+        val server = prefs.gameServer
+        if (!REQUIRED_TEMPLATES.all { images.hasServerImage(it, server) }) return
         recoverLastFaceCard(
             pending = {
                 useSameSnapIn {
@@ -38,6 +40,15 @@ class LastFaceCardRecovery @Inject constructor(api: IFgoAutomataApi) : IFgoAutom
             },
             retry = { locations.attack.clickLocation(cards[2]).click() },
             settle = { 1.seconds.wait() }
+        )
+    }
+
+    companion object {
+        internal val REQUIRED_TEMPLATES = listOf(
+            Images.CardSelectionBack,
+            Images.CardSelectedFirst,
+            Images.CardSelectedSecond,
+            Images.CardSelected,
         )
     }
 }

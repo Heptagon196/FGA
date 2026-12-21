@@ -51,6 +51,11 @@ class ImageLoader @Inject constructor(
     private var currentGameServer: GameServer = GameServers.default
     private var regionCachedPatterns = mutableMapOf<CacheKey, Pattern>()
 
+    override fun hasServerImage(img: Images, gameServer: GameServer?): Boolean {
+        val actual = gameServer ?: prefs.gameServer
+        return context.assets.list(actual.simple)?.contains(img.path) == true
+    }
+
     override operator fun get(img: Images, gameServer: GameServer?): Pattern = synchronized(regionCachedPatterns) {
         val path = img.path
 
