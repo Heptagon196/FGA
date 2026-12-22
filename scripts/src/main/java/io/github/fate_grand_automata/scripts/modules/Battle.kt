@@ -12,6 +12,21 @@ import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 import kotlin.time.Duration.Companion.seconds
 
+/**
+ * Result of an optional external battle-turn hook (e.g. FGAA conditional battle runtime).
+ * Returning [Fallthrough] preserves upstream FGA AutoSkill + SkillSpam + Card execution unchanged.
+ */
+sealed interface BattleTurnHookResult {
+    data object Fallthrough : BattleTurnHookResult
+    data object Handled : BattleTurnHookResult
+    data object PauseBattle : BattleTurnHookResult
+}
+
+interface BattleTurnHook {
+    fun onBattleReset(completedRuns: Int) {}
+    fun tryPerformTurn(stage: Int, turn: Int): BattleTurnHookResult = BattleTurnHookResult.Fallthrough
+}
+
 @ScriptScope
 class Battle @Inject constructor(
     api: IFgoAutomataApi,
@@ -26,6 +41,8 @@ class Battle @Inject constructor(
     private val stageTracker: StageTracker,
     private val autoChooseTarget: AutoChooseTarget,
 ) : IFgoAutomataApi by api {
+    var turnHook: BattleTurnHook? = null
+
     init {
         prefs.stopAfterThisRun = false
         state.markStartTime()
@@ -42,6 +59,8 @@ class Battle @Inject constructor(
             servantTracker.nextRun()
 
             prefs.updateCompletedRuns(state.runs)
+
+            turnHook?.onBattleReset(state.runs)
         }
 
         if (prefs.stopAfterThisRun) {
@@ -77,6 +96,17 @@ class Battle @Inject constructor(
         }
 
         servantTracker.beginTurn()
+
+        when (turnHook?.tryPerformTurn(state.stage, state.turn)) {
+            BattleTurnHookResult.Handled -> {
+                0.5.seconds.wait()
+                return
+            }
+            BattleTurnHookResult.PauseBattle -> {
+                throw AutoBattle.BattleExitException(AutoBattle.ExitReason.Paused)
+            }
+            BattleTurnHookResult.Fallthrough, null -> Unit
+        }
 
         val npUsage = autoSkill.execute(state.stage, state.turn)
         skillSpam.spamSkills()

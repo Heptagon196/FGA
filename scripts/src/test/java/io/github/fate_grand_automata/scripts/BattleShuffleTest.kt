@@ -149,4 +149,43 @@ class BattleShuffleTest {
             }
         }
     }
+
+    @Test fun turnHookHandlesPausesFallsThroughAndReceivesBattleResets() {
+        val f = Fixture(ShuffleCardsEnum.None, 1)
+        val observed = mutableListOf<String>()
+        var nextResult: BattleTurnHookResult = BattleTurnHookResult.Handled
+        f.battle.turnHook = object : BattleTurnHook {
+            override fun onBattleReset(completedRuns: Int) {
+                observed += "reset:$completedRuns"
+            }
+
+            override fun tryPerformTurn(stage: Int, turn: Int): BattleTurnHookResult {
+                observed += "turn:$stage:$turn"
+                return nextResult
+            }
+        }
+
+        // 1. Handled skips legacy AutoSkill + Attack + Card clicks completely (0-based stage=0, turn=0)
+        f.battle.performBattle()
+        assertEquals(listOf("turn:0:0"), observed)
+        verify(exactly = 0) { f.skills.execute(any(), any()) }
+        verify(exactly = 0) { f.cards.clickCommandCards(any(), any()) }
+
+        // 2. Fallthrough runs standard upstream AutoSkill + Attack + Card clicks (stage=0, turn=1)
+        nextResult = BattleTurnHookResult.Fallthrough
+        f.battle.performBattle()
+        verify(exactly = 1) { f.skills.execute(0, 1) }
+        verify(exactly = 1) { f.cards.clickCommandCards(normal, NPUsage.none) }
+
+        // 3. PauseBattle exits cleanly with ExitReason.Paused
+        nextResult = BattleTurnHookResult.PauseBattle
+        val exit = assertFailsWith<io.github.fate_grand_automata.scripts.entrypoints.AutoBattle.BattleExitException> {
+            f.battle.performBattle()
+        }
+        assertEquals(io.github.fate_grand_automata.scripts.entrypoints.AutoBattle.ExitReason.Paused, exit.reason)
+
+        // 4. resetState notifies turnHook with updated completed run count
+        f.battle.resetState()
+        assertTrue("reset:1" in observed)
+    }
 }

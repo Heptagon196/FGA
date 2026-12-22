@@ -199,4 +199,30 @@ class SupportSelectionTest {
             ),
         )
     }
+
+    @Test
+    fun `extendedSupportHook selects stops manually without relaxing criteria or falls through`() {
+        val decider = mockk<SupportModeDecider>()
+        val loop = mockk<SupportSelectionLoop>()
+        val prefs = mockk<ISupportPreferences>()
+        every { prefs.selectionMode } returns SupportSelectionModeEnum.Preferred
+        every { prefs.fallbackTo } returns SupportSelectionModeEnum.First
+
+        val support = Support(decider, loop, prefs)
+
+        // 1. Selected short-circuits legacy support selection
+        support.extendedSupportHook = object : io.github.fate_grand_automata.scripts.modules.ExtendedSupportHook {
+            override fun trySelectSupport(selectionMode: SupportSelectionModeEnum) =
+                io.github.fate_grand_automata.scripts.modules.ExtendedSupportHookResult.Selected
+        }
+        support.selectSupport()
+
+        // 2. StopManual throws SupportSelectionManual and NEVER falls back to First!
+        support.extendedSupportHook = object : io.github.fate_grand_automata.scripts.modules.ExtendedSupportHook {
+            override fun trySelectSupport(selectionMode: SupportSelectionModeEnum) =
+                io.github.fate_grand_automata.scripts.modules.ExtendedSupportHookResult.StopManual
+        }
+        val exit = assertFailsWith<AutoBattle.BattleExitException> { support.selectSupport() }
+        assertEquals(AutoBattle.ExitReason.SupportSelectionManual, exit.reason)
+    }
 }
