@@ -7,6 +7,7 @@ import io.github.fate_grand_automata.scripts.enums.CardTypeEnum
 import io.github.fate_grand_automata.scripts.models.CommandCard
 import io.github.fate_grand_automata.scripts.models.FieldSlot
 import io.github.fate_grand_automata.scripts.models.OrderChangeMember
+import io.github.fate_grand_automata.scripts.models.ServantTarget
 import io.github.fate_grand_automata.scripts.models.TeamSlot
 import io.github.fate_grand_automata.scripts.models.skills
 import io.github.fate_grand_automata.scripts.models.toFieldSlot
@@ -17,10 +18,116 @@ import javax.inject.Inject
 import kotlin.collections.mapValues
 import kotlin.time.Duration.Companion.milliseconds
 
+/** Deterministic NP card-color change rule for one servant skill slot (`1..3`) from Chaldea data. */
+data class NpSkillChangeRule(
+    val skillNum: Int,
+    /** Remaining turns (`> 0`), or `<= 0` for permanent/indefinite until replaced. */
+    val turns: Int,
+    /** Left-to-right choice dialog card colors matching FGO's dialog button order. */
+    val choices: List<CardTypeEnum>,
+)
+
+/** Vision-locked frontline servant identity for one [FieldSlot] (Stage 1). */
+data class FrontlineVisionLock(
+    val baseIconId: String,
+    val servantId: Int? = null,
+    val entityId: String? = null,
+    val gameplayFormId: String? = null,
+    val score: Float = 0f,
+    val margin: Float = 0f,
+    val appearanceMargin: Float? = null,
+    val npCardType: CardTypeEnum? = null,
+    /**
+     * Chaldea skill NP-card-color change rules:
+     * - `null`: unavailable (legacy index/vanilla hook) -> fall back to legacy dialog check
+     * - `emptyList()`: verified none -> never open details dialog for choice skills
+     * - non-empty: resolve directly from the clicked [ServantTarget] + turn countdown (0 dialogs)
+     */
+    val npSkillChanges: List<NpSkillChangeRule>? = null,
+)
+
+/** Outcome of Stage 2A vision command-card ownership detection for one face card. */
+sealed interface VisionCardOwnerOutcome {
+    /** Unique, reliable frontline slot ownership. */
+    data class Resolved(val fieldSlot: FieldSlot) : VisionCardOwnerOutcome
+
+    /**
+     * Explicit same-form duplicate frontline ambiguity (e.g. dual Castoria without distinguishing badge/appearance).
+     * Callers MUST preserve `TeamSlot.Unknown` rather than letting legacy template fallback fabricate a split.
+     */
+    data class AmbiguousDuplicate(val candidateSlots: List<FieldSlot>) : VisionCardOwnerOutcome
+
+    /** Low confidence, incomplete frontline, or unreadable crop. */
+    data object Unresolved : VisionCardOwnerOutcome
+}
+
+/**
+ * Optional external vision hook for zero-dialog frontline identification (Stage 1) and
+ * frontline 3-way command-card / NP ownership recognition (Stage 2A).
+ * Defaults to `null` so vanilla FGA behavior is 100% unchanged when not attached.
+ */
+interface BattleVisionHook {
+    /**
+     * Stage 1: identifies frontline servants from the battle-screen bottom status portraits
+     * (batch-3, zero details-dialog clicks). Returning null or empty falls back to legacy FGA tracking.
+     */
+    fun detectFrontline(screenshot: Pattern): Map<FieldSlot, FrontlineVisionLock>? = null
+
+    /**
+     * Stage 2A: matches the 5 big command cards on the attack screen against the locked [frontline]
+     * (3-way matching). Returning null falls back to legacy FGA face-card template matching.
+     * Visually indistinguishable duplicate frontline icons must return null rather than a fabricated split.
+     */
+    fun detectCommandCardOwners(
+        screenshot: Pattern,
+        frontline: Map<FieldSlot, FrontlineVisionLock>,
+    ): Map<CommandCard.Face, FieldSlot?>? = null
+
+    /**
+     * Detailed Stage 2A card ownership hook distinguishing unique [VisionCardOwnerOutcome.Resolved],
+     * explicit [VisionCardOwnerOutcome.AmbiguousDuplicate] (must NOT fall back to legacy templates),
+     * and [VisionCardOwnerOutcome.Unresolved]. Defaults to wrapping [detectCommandCardOwners].
+     */
+    fun detectCommandCardOutcomes(
+        screenshot: Pattern,
+        frontline: Map<FieldSlot, FrontlineVisionLock>,
+        expectedActiveSlots: Int? = null,
+        supportFieldSlot: FieldSlot? = null,
+    ): Map<CommandCard.Face, VisionCardOwnerOutcome>? {
+        val legacy = detectCommandCardOwners(screenshot, frontline) ?: return null
+        return CommandCard.Face.list.associateWith { face ->
+            legacy[face]?.let { VisionCardOwnerOutcome.Resolved(it) } ?: VisionCardOwnerOutcome.Unresolved
+        }
+    }
+
+    /**
+     * Optional Stage 2A NP-card presence detector used when zero-dialog mode skipped capturing
+     * details-dialog face-card templates. Returning null falls back to legacy face-card template matching.
+     */
+    fun detectUsableNpCards(
+        screenshot: Pattern,
+        frontline: Map<FieldSlot, FrontlineVisionLock>,
+    ): Set<CommandCard.NP>? = null
+}
+
 @ScriptScope
 class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battleConfig: IBattleConfig) :
     IFgoAutomataApi by api,
     AutoCloseable {
+
+    var visionHook: BattleVisionHook? = null
+
+    private val _frontlineVisionLocks = mutableMapOf<FieldSlot, FrontlineVisionLock>()
+    val frontlineVisionLocks: Map<FieldSlot, FrontlineVisionLock> get() = _frontlineVisionLocks.toMap()
+    private val visionBaseIconsByTeamSlot = mutableMapOf<TeamSlot, MutableSet<String>>()
+    private val visionEntityIdsByTeamSlot = mutableMapOf<TeamSlot, MutableSet<String>>()
+
+    private fun resolveLockEntityId(lock: FrontlineVisionLock): String? =
+        lock.entityId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: lock.baseIconId.trim().takeIf { it.isNotEmpty() }
+                ?.substringBefore("_asc")
+                ?.substringBefore("_cos")
+                ?.takeIf { it.isNotEmpty() }
 
     private val servantQueue = mutableListOf<TeamSlot>()
     private val _deployed = mutableMapOf<FieldSlot, TeamSlot>()
@@ -40,6 +147,8 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
      * They take precedence over the type of the form until a read confirms the form's type again.
      */
     private val changedNpCardTypes = mutableMapOf<TeamSlot, CardTypeEnum>()
+    /** Remaining active turns for Chaldea-derived [changedNpCardTypes]; ticks down only while on field. */
+    private val changedNpCardTurnsRemaining = mutableMapOf<TeamSlot, Int>()
 
     /**
      * Tracks when to reopen each Servant's details. A readable counter delays the next check
@@ -65,7 +174,10 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         // Every run starts with all Servants in the form they entered the field in
         transformedServants.clear()
         changedNpCardTypes.clear()
+        changedNpCardTurnsRemaining.clear()
         npCardTypesToReadAgain.clear()
+        _frontlineVisionLocks.clear()
+        visionBaseIconsByTeamSlot.clear()
     }
 
     init {
@@ -81,6 +193,10 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
 
     val checkImages = mutableMapOf<TeamSlot, TeamSlotData>()
     private var supportSlot: TeamSlot? = null
+
+    /** Active frontline [FieldSlot] currently holding the Support Servant, or `null` if absent / treated as own. */
+    val supportFieldSlot: FieldSlot?
+        get() = supportSlot?.toFieldSlot()
 
     private val faceCardImages = mutableMapOf<TeamSlot, MutableList<Pattern>>()
 
@@ -137,6 +253,18 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
             supportSlot = teamSlot
         }
 
+        _frontlineVisionLocks[slot]?.let { lock ->
+            visionBaseIconsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(lock.baseIconId)
+            resolveLockEntityId(lock)?.let { ent ->
+                visionEntityIdsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(ent)
+            }
+            lock.npCardType?.takeUnless { it == CardTypeEnum.Unknown }?.let { knownNp ->
+                if (teamSlot !in npCardTypes) {
+                    npCardTypes[teamSlot] = knownNp
+                }
+            }
+        }
+
         // Supports also get a face card, so that their NP type is known
         // Don't useSameSnapIn here, since we open a dialog
         initFaceCard(teamSlot, slot)?.let { npCardTypes[teamSlot] = it }
@@ -174,7 +302,44 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         transformedNpCardTypes.remove(teamSlot)
         transformedServants.remove(teamSlot)
         changedNpCardTypes.remove(teamSlot)
+        changedNpCardTurnsRemaining.remove(teamSlot)
         npCardTypesToReadAgain.remove(teamSlot)
+        visionBaseIconsByTeamSlot.remove(teamSlot)
+        visionEntityIdsByTeamSlot.remove(teamSlot)
+    }
+
+    /**
+     * Stage 1 zero-dialog frontline identification: runs one color battle-screen capture and
+     * updates [_frontlineVisionLocks] via [visionHook]. No-op when [visionHook] is null.
+     */
+    private fun refreshVisionFrontline() {
+        val hook = visionHook ?: return
+        val detected = try {
+            useColor {
+                useSameSnapIn {
+                    locations.scriptArea.getPattern("battle-vision-frontline").use { screenshot ->
+                        hook.detectFrontline(screenshot)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+        _frontlineVisionLocks.clear()
+        if (!detected.isNullOrEmpty()) {
+            _frontlineVisionLocks.putAll(detected)
+        }
+    }
+
+    private fun canSkipFaceCardDialog(teamSlot: TeamSlot, slot: FieldSlot, addAnotherImage: Boolean): Boolean {
+        if (visionHook == null || slot !in _frontlineVisionLocks) return false
+        val needsNpType = battleConfig.useChainPriority.any { it }
+        if (!needsNpType) return true
+        return if (addAnotherImage) {
+            transformedNpCardTypes[teamSlot] != null
+        } else {
+            formNpCardType(teamSlot) != null
+        }
     }
 
     /**
@@ -185,6 +350,9 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
      */
     private fun initFaceCard(teamSlot: TeamSlot, slot: FieldSlot, addAnotherImage: Boolean = false): CardTypeEnum? {
         if (prefs.skipServantFaceCardCheck || (!addAnotherImage && teamSlot in faceCardImages)) {
+            return null
+        }
+        if (canSkipFaceCardDialog(teamSlot, slot, addAnotherImage)) {
             return null
         }
 
@@ -292,6 +460,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
                 .exists(images[Images.ServantExist], similarity = 0.70)
         ) {
             _deployed.remove(slot)
+            _frontlineVisionLocks.remove(slot)
             servantQueue.clear()
             return
         }
@@ -306,7 +475,17 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
             return
         }
 
-        val isDifferentServant = checkImage.none { it in locations.battle.servantChangeCheckRegion(slot) }
+        val visionLock = _frontlineVisionLocks[slot]
+        val visionEntityId = visionLock?.let { resolveLockEntityId(it) }
+        val knownEntityIds = visionEntityIdsByTeamSlot[teamSlot]
+        // Compare servant `entityId` (NOT `baseIconId` or `gameplayFormId`) so same-form ascension flicker
+        // or in-place skill transformations (Mélusine/Ptolemaios) update appearance hints without falsely
+        // dequeueing a reserve member from `servantQueue` (docs/avatar-vision-integration.md §9.1).
+        val isDifferentServant = if (visionEntityId != null && !knownEntityIds.isNullOrEmpty()) {
+            visionEntityId !in knownEntityIds
+        } else {
+            checkImage.none { it in locations.battle.servantChangeCheckRegion(slot) }
+        }
         val isSupport = isSupport(slot)
         val wasSupport = supportSlot == teamSlot
 
@@ -331,11 +510,129 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
                     ),
                 )
             }
+        } else if (visionLock != null) {
+            visionBaseIconsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(visionLock.baseIconId)
+            if (visionEntityId != null) {
+                visionEntityIdsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(visionEntityId)
+            }
         }
+    }
+
+    /**
+     * Handles post-skill NP card-color updates for [fieldSlot] after casting [skillNum] (`1..3`) with [targets].
+     *
+     * When Chaldea-derived [FrontlineVisionLock.npSkillChanges] metadata is present:
+     * - Skills without an NP-color-change rule (e.g. Kukulkan, BB Dubai, UDK-Barghest, Soujuurou) do nothing (0 dialogs).
+     * - Skills with a rule (e.g. Emiya S3, Space Ishtar S2) update [changedNpCardTypes] and [changedNpCardTurnsRemaining]
+     *   directly from the clicked choice target (0 dialogs on both cast and expiration!).
+     * Falls back to legacy [refreshNpCardType] / [npCardTypeMayHaveChanged] only when metadata is absent or choice is unmapped.
+     */
+    fun onServantSkillCast(
+        fieldSlot: FieldSlot,
+        skillNum: Int,
+        targets: List<ServantTarget>,
+        isBattleScreenBack: Boolean,
+    ) {
+        if (prefs.skipServantFaceCardCheck || battleConfig.useChainPriority.none { it }) return
+        val teamSlot = _deployed[fieldSlot]?.takeUnless { it is TeamSlot.Unknown } ?: return
+
+        val skillRules = _frontlineVisionLocks[fieldSlot]?.npSkillChanges
+        if (skillRules != null) {
+            val rule = skillRules.firstOrNull { it.skillNum == skillNum } ?: return
+            val chosenCard = resolveSkillChoiceNpCard(rule, targets)
+            if (chosenCard != null && chosenCard != CardTypeEnum.Unknown) {
+                npCardTypesToReadAgain.remove(teamSlot)
+                if (chosenCard == formNpCardType(teamSlot)) {
+                    changedNpCardTypes.remove(teamSlot)
+                    changedNpCardTurnsRemaining.remove(teamSlot)
+                } else {
+                    changedNpCardTypes[teamSlot] = chosenCard
+                    if (rule.turns > 0) {
+                        changedNpCardTurnsRemaining[teamSlot] = rule.turns
+                    } else {
+                        changedNpCardTurnsRemaining.remove(teamSlot)
+                    }
+                }
+                return
+            }
+        }
+
+        val hasChoice = targets.any { target ->
+            when (target) {
+                ServantTarget.A, ServantTarget.B, ServantTarget.C, ServantTarget.Transform -> false
+                else -> true
+            }
+        }
+        if (hasChoice) {
+            if (isBattleScreenBack) {
+                refreshNpCardType(fieldSlot)
+            } else {
+                npCardTypeMayHaveChanged(fieldSlot)
+            }
+        }
+    }
+
+    private fun resolveSkillChoiceNpCard(rule: NpSkillChangeRule, targets: List<ServantTarget>): CardTypeEnum? {
+        val choices = rule.choices
+        if (choices.isEmpty()) return null
+        if (choices.size == 1) return choices[0]
+
+        val idx: Int? = when (choices.size) {
+            2 -> targets.firstNotNullOfOrNull { target ->
+                when (target) {
+                    ServantTarget.Left,
+                    ServantTarget.Option1,
+                    ServantTarget.SpecialTarget.Choice2OptionA,
+                    -> 0
+                    ServantTarget.Right,
+                    ServantTarget.Option2,
+                    ServantTarget.SpecialTarget.Choice2OptionB,
+                    -> 1
+                    else -> null
+                }
+            }
+            3 -> targets.firstNotNullOfOrNull { target ->
+                when (target) {
+                    ServantTarget.SpecialTarget.Choice3OptionA -> 0
+                    ServantTarget.SpecialTarget.Choice3OptionB -> 1
+                    ServantTarget.SpecialTarget.Choice3OptionC -> 2
+                    else -> null
+                }
+            } ?: targets.firstNotNullOfOrNull { target ->
+                when (target) {
+                    ServantTarget.A -> 0
+                    ServantTarget.B -> 1
+                    ServantTarget.C -> 2
+                    else -> null
+                }
+            }
+            else -> null
+        }
+        return idx?.let { choices.getOrNull(it) }
     }
 
     fun beginTurn() {
         npCardTypesToReadAgain.beginTurn()
+        // Tick down Chaldea-tracked temporary NP card changes for servants currently on the field
+        // (benched servants freeze their buff duration in FGO).
+        val onFieldTeamSlots = _deployed.values.toSet()
+        val expiredSlots = mutableListOf<TeamSlot>()
+        changedNpCardTurnsRemaining.forEach { (slot, remaining) ->
+            if (slot in onFieldTeamSlots) {
+                val next = remaining - 1
+                if (next <= 0) {
+                    expiredSlots += slot
+                } else {
+                    changedNpCardTurnsRemaining[slot] = next
+                }
+            }
+        }
+        expiredSlots.forEach { slot ->
+            changedNpCardTurnsRemaining.remove(slot)
+            changedNpCardTypes.remove(slot)
+        }
+
+        refreshVisionFrontline()
         FieldSlot.list.forEach {
             check(it)
         }
@@ -359,6 +656,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
                 _deployed[startingSlot] = servantQueue[subIndex]
                 servantQueue[subIndex] = swapOut
 
+                refreshVisionFrontline()
                 check(startingSlot)
 
                 // beginTurn() only runs NP type re-checks for the Servants on the field at that time,
@@ -430,9 +728,28 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
             return emptySet()
         }
 
-        val npCards = CommandCard.NP.list.toSet()
         val deployedServants = faceCardImages
             .filterKeys { it in deployed.values }
+
+        val hook = visionHook
+        if (deployedServants.isEmpty() && hook != null && _frontlineVisionLocks.isNotEmpty()) {
+            val visionDetected = try {
+                useColor {
+                    useSameSnapIn {
+                        locations.scriptArea.getPattern("battle-vision-np-cards").use { screenshot ->
+                            hook.detectUsableNpCards(screenshot, frontlineVisionLocks)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (visionDetected != null) {
+                return visionDetected
+            }
+        }
+
+        val npCards = CommandCard.NP.list.toSet()
 
         val scores = npCards
             .map { npCard ->
@@ -468,6 +785,32 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         val teamSlot = _deployed[fieldSlot] ?: return
         val checkImage = checkImages[teamSlot]?.checkImage ?: return
         val portraitRegion = locations.battle.servantChangeCheckRegion(fieldSlot)
+
+        if (visionHook != null) {
+            val previousLock = _frontlineVisionLocks[fieldSlot]
+            refreshVisionFrontline()
+            val updatedLock = _frontlineVisionLocks[fieldSlot]
+            if (updatedLock != null && previousLock != null) {
+                val knownIcons = visionBaseIconsByTeamSlot.getOrPut(teamSlot) { mutableSetOf(previousLock.baseIconId) }
+                if (updatedLock.baseIconId !in knownIcons) {
+                    knownIcons.add(updatedLock.baseIconId)
+                    transformedServants += teamSlot
+                    updatedLock.npCardType?.takeUnless { it == CardTypeEnum.Unknown }?.let { knownNp ->
+                        transformedNpCardTypes[teamSlot] = knownNp
+                    }
+                    initFaceCard(teamSlot, fieldSlot, addAnotherImage = true)
+                        ?.let { transformedNpCardTypes[teamSlot] = it }
+                    return
+                } else if (knownIcons.size >= 2) {
+                    if (updatedLock.baseIconId == knownIcons.first()) {
+                        transformedServants -= teamSlot
+                    } else {
+                        transformedServants += teamSlot
+                    }
+                    return
+                }
+            }
+        }
 
         // checkImage[0] is the form the Servant entered the field in, checkImage[1] the other form once known
         val originalForm = checkImage.first()

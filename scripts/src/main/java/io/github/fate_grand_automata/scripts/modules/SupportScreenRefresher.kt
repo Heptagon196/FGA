@@ -51,16 +51,27 @@ class SupportScreenRefresher @Inject constructor(
         lastSupportRefreshTimestamp = TimeSource.Monotonic.markNow()
     }
 
-    private fun waitTillListLoads() {
+    private fun waitTillListLoads(): Boolean {
+        var consecutiveDialogChecks = 0
         try {
             while (true) {
                 when {
-                    connectionRetry.needsToRetry() -> connectionRetry.retry()
+                    connectionRetry.needsToRetry() -> {
+                        consecutiveDialogChecks = 0
+                        connectionRetry.retry()
+                    }
 
-                    // wait for dialogs to close
-                    screen.isAnyDialogOpen() -> screen.delay(1.seconds)
+                    // wait for dialogs to close; if SupportExtra stays absent continuously (e.g. transitioned into Battle), exit safely.
+                    screen.isAnyDialogOpen() -> {
+                        if (++consecutiveDialogChecks >= 8) {
+                            return false
+                        }
+                        screen.delay(1.seconds)
+                    }
 
-                    screen.isListLoaded() -> return
+                    screen.isListLoaded() -> return true
+
+                    else -> consecutiveDialogChecks = 0
                 }
 
                 screen.delay(100.milliseconds)
@@ -70,8 +81,9 @@ class SupportScreenRefresher @Inject constructor(
         }
     }
 
-    fun waitForSupportScreenToLoad() {
-        waitTillListLoads()
+    fun waitForSupportScreenToLoad(): Boolean {
+        if (!waitTillListLoads()) return false
         supportClassPicker.selectSupportClass()
+        return true
     }
 }

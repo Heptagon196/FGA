@@ -11,6 +11,8 @@ import io.github.fate_grand_automata.scripts.models.battle.BattleState
 import io.github.fate_grand_automata.scripts.modules.Battle
 import io.github.fate_grand_automata.scripts.modules.CEDropsTracker
 import io.github.fate_grand_automata.scripts.modules.ConnectionRetry
+import io.github.fate_grand_automata.scripts.modules.InventoryFullHook
+import io.github.fate_grand_automata.scripts.modules.InventoryFullHookResult
 import io.github.fate_grand_automata.scripts.modules.MaterialsTracker
 import io.github.fate_grand_automata.scripts.modules.PartySelection
 import io.github.fate_grand_automata.scripts.modules.Refill
@@ -91,6 +93,8 @@ class AutoBattle @Inject constructor(
     private var canScreenshotBondCE = false
 
     private var isQuestClose = false
+
+    var inventoryFullHook: InventoryFullHook? = null
 
     override fun script(): Nothing {
         try {
@@ -415,6 +419,10 @@ class AutoBattle @Inject constructor(
             // Uses less battery to wait than to search for images for a few seconds.
             // Adjust according to device.
             5.seconds.wait()
+        } else {
+            // Repeat quests skip Party Selection and transition directly from Support to Battle;
+            // allow the Support screen to fade out so the main loop does not re-enter support().
+            2.seconds.wait()
         }
     }
 
@@ -497,7 +505,12 @@ class AutoBattle @Inject constructor(
 
         when {
             closeScreen -> throw BattleExitException(ExitReason.LimitRuns(state.runs))
-            inventoryFull -> throw BattleExitException(ExitReason.InventoryFull)
+            inventoryFull -> {
+                when (inventoryFullHook?.tryHandleInventoryFull()) {
+                    InventoryFullHookResult.Handled -> return
+                    else -> throw BattleExitException(ExitReason.InventoryFull)
+                }
+            }
             confirmPodUsage -> locations.ordealCallConfirmPodUseRegion.center.click()
         }
 

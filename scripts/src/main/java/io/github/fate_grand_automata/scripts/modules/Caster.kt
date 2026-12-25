@@ -108,27 +108,30 @@ class Caster @Inject constructor(
         } else {
             val isBattleScreenBack = waitForAnimationToFinish()
 
-            // A skill with a choice can change the NP type (e.g. Emiya's or BB Dubai's).
-            // The details dialog can only be opened once the battle screen is back.
-            if (skill is Skill.Servant && targets.any { it.isChoice() }) {
-                if (isBattleScreenBack) {
-                    servantTracker.refreshNpCardType(skill.fieldSlot())
-                } else {
-                    servantTracker.npCardTypeMayHaveChanged(skill.fieldSlot())
-                }
+            // A skill can change the NP card type (e.g. Emiya S3, Space Ishtar S2).
+            // Delegate to ServantTracker so Chaldea-backed vision locks resolve it with 0 dialogs,
+            // while vanilla FGA / legacy indices preserve details-dialog re-reads.
+            if (skill is Skill.Servant) {
+                servantTracker.onServantSkillCast(
+                    fieldSlot = skill.fieldSlot(),
+                    skillNum = skill.skillNum(),
+                    targets = targets,
+                    isBattleScreenBack = isBattleScreenBack,
+                )
             }
         }
-    }
-
-    private fun ServantTarget.isChoice() = when (this) {
-        ServantTarget.A, ServantTarget.B, ServantTarget.C, ServantTarget.Transform -> false
-        else -> true
     }
 
     private fun Skill.Servant.fieldSlot() = when (this) {
         in Skill.Servant.list.take(3) -> FieldSlot.A
         in Skill.Servant.list.slice(3..5) -> FieldSlot.B
         else -> FieldSlot.C
+    }
+
+    private fun Skill.Servant.skillNum() = when (this) {
+        in Skill.Servant.skill1 -> 1
+        in Skill.Servant.skill2 -> 2
+        else -> 3
     }
 
     fun castServantSkill(skill: Skill.Servant, target: ServantTarget?) = castSkill(skill, target)

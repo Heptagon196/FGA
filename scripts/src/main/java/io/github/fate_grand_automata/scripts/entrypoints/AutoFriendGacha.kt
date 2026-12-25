@@ -2,6 +2,8 @@ package io.github.fate_grand_automata.scripts.entrypoints
 
 import io.github.fate_grand_automata.scripts.IFgoAutomataApi
 import io.github.fate_grand_automata.scripts.Images
+import io.github.fate_grand_automata.scripts.modules.InventoryFullHook
+import io.github.fate_grand_automata.scripts.modules.InventoryFullHookResult
 import io.github.lib_automata.EntryPoint
 import io.github.lib_automata.ExitManager
 import io.github.lib_automata.Location
@@ -27,6 +29,8 @@ class AutoFriendGacha @Inject constructor(exitManager: ExitManager, api: IFgoAut
     private var isInLoop = false
     private var initialScreen = false
 
+    var inventoryFullHook: InventoryFullHook? = null
+
     private fun countNext() {
         if (prefs.shouldLimitFP && count >= prefs.limitFP) {
             throw ExitException(ExitReason.Limit(count))
@@ -38,7 +42,10 @@ class AutoFriendGacha @Inject constructor(exitManager: ExitManager, api: IFgoAut
     override fun script(): Nothing {
         val screens: Map<() -> Boolean, () -> Unit> = mapOf(
             { isInventoryFull() } to {
-                throw ExitException(ExitReason.InventoryFull)
+                when (inventoryFullHook?.tryHandleInventoryFull()) {
+                    InventoryFullHookResult.Handled -> Unit
+                    else -> throw ExitException(ExitReason.InventoryFull)
+                }
             },
             { isFirstSummon() } to {
                 // First 10x or 100x Summon
