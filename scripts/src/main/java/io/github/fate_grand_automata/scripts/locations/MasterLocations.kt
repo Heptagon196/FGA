@@ -48,6 +48,10 @@ class MasterLocations @Inject constructor(
     val masterSkillOpenClick
         get() = Location(0, 640) + masterOffsetNewUI
 
+    /** Horizontal strip covering all 3 Master Skill icons (A..C) used to detect drawer open & settle. */
+    val masterSkillStripRegion
+        get() = Region(-612, 570, 440, 100) + masterOffsetNewUI
+
     val commandSpellSearchRegion = when (isWide) {
         true -> Region(-590, 180, 190, 120).xFromRight()
         false -> Region(-520, 210, 190, 120).xFromRight()

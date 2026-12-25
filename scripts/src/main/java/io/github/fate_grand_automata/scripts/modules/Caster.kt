@@ -13,6 +13,7 @@ import io.github.fate_grand_automata.scripts.models.ServantTarget
 import io.github.fate_grand_automata.scripts.models.Skill
 import io.github.fate_grand_automata.scripts.models.battle.BattleState
 import io.github.lib_automata.Location
+import io.github.lib_automata.Pattern
 import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 import kotlin.time.Duration
@@ -65,6 +66,17 @@ class Caster @Inject constructor(
     private fun castSkill(skill: Skill, target: ServantTarget?) = castSkill(skill, listOfNotNull(target))
 
     private fun castSkill(skill: Skill, targets: List<ServantTarget>) {
+        val canEarlyExitFirstTarget = servantTracker.visionHook != null &&
+            skill !is Skill.CommandSpell &&
+            skillConfirmation != true &&
+            targets.firstOrNull()?.let { it != ServantTarget.Transform } == true &&
+            prefs.skillDelay.inWholeMilliseconds > TARGET_DIALOG_MIN_WAIT_MS
+        val battleVisibleBeforeSkill = if (canEarlyExitFirstTarget) {
+            images[Images.BattleScreen] in locations.battle.screenCheckRegion
+        } else {
+            false
+        }
+
         when (skill) {
             is Skill.Master -> locations.battle.master.locate(skill)
             is Skill.Servant -> locations.battle.locate(skill)
@@ -87,8 +99,13 @@ class Caster @Inject constructor(
             confirmSkillUse()
         }
 
-        targets.forEach { target ->
-            prefs.skillDelay.wait()
+        targets.forEachIndexed { index, target ->
+            waitBeforeSkillTarget(
+                skill = skill,
+                target = target,
+                isFirstTarget = index == 0,
+                battleVisibleBeforeSkill = battleVisibleBeforeSkill,
+            )
 
             selectSkillTarget(target)
         }
@@ -194,11 +211,126 @@ class Caster @Inject constructor(
         castSkill(skill, target)
     }
 
+    /**
+     * Low-burden early-exit wait for the first target-selection dialog (`prefs.skillDelay`).
+     *
+     * When FGO's in-game skill confirmation is off and the skill is not a Command Spell,
+     * the target selection overlay dims the battle screen and hides [Images.BattleScreen] as soon
+     * as it finishes popping in (~150-230ms). Multi-dialog follow-up targets (`!isFirstTarget`),
+     * Command Spells, and in-game skill confirmation keep the exact original `prefs.skillDelay.wait()`.
+     */
+    private fun waitBeforeSkillTarget(
+        skill: Skill,
+        target: ServantTarget,
+        isFirstTarget: Boolean,
+        battleVisibleBeforeSkill: Boolean,
+    ) {
+        val maxWaitMs = prefs.skillDelay.inWholeMilliseconds
+        if (
+            servantTracker.visionHook == null ||
+            !battleVisibleBeforeSkill ||
+            !isFirstTarget ||
+            skill is Skill.CommandSpell ||
+            target == ServantTarget.Transform ||
+            skillConfirmation == true ||
+            maxWaitMs <= TARGET_DIALOG_MIN_WAIT_MS
+        ) {
+            prefs.skillDelay.wait()
+            return
+        }
+
+        val minWaitStartNs = System.nanoTime()
+        TARGET_DIALOG_MIN_WAIT_MS.milliseconds.wait()
+        var elapsedMs = maxOf(
+            TARGET_DIALOG_MIN_WAIT_MS,
+            (System.nanoTime() - minWaitStartNs) / 1_000_000L,
+        )
+
+        var iterations = 0
+        while (iterations < TARGET_DIALOG_MAX_ITERATIONS) {
+            iterations++
+            val iterStartNs = System.nanoTime()
+            val battleStillVisible = images[Images.BattleScreen] in locations.battle.screenCheckRegion
+            if (!battleStillVisible) {
+                return
+            }
+
+            val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
+            elapsedMs += workMs
+            val remainingMs = maxWaitMs - elapsedMs
+            if (remainingMs <= 0L) {
+                return
+            }
+            val sleepMs = maxOf(TARGET_DIALOG_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
+            val sleepStartNs = System.nanoTime()
+            sleepMs.milliseconds.wait()
+            elapsedMs += maxOf(sleepMs, (System.nanoTime() - sleepStartNs) / 1_000_000L)
+        }
+    }
+
     private fun openMasterSkillMenu() {
+        val stripRegion = locations.battle.master.masterSkillStripRegion
+        val beforeStrip = runCatching { stripRegion.getPattern("master-skill-before") }.getOrNull()
+
         locations.battle.master.masterSkillOpenClick.click()
 
-        // Increased from 0.5 to 1.5 seconds to account for slower devices and ensure the menu opens reliably.
-        1.5.seconds.wait()
+        if (beforeStrip == null) {
+            MASTER_MENU_MAX_WAIT_MS.milliseconds.wait()
+            return
+        }
+
+        // Low-burden drawer settle detection (<1ms template check, zero ONNX):
+        // 1. Skip unavoidable slide-in起步 animation (200ms).
+        // 2. Poll serially up to the original 1.5s ceiling with adaptive interval max(100ms, workMs).
+        // 3. Exit early only once the A..C strip BOTH differs from pre-click background (<0.78)
+        //    AND matches the previous opened probe (>=0.94), proving the drawer finished sliding.
+        var prevOpenedStrip: Pattern? = null
+        try {
+            val minWaitStartNs = System.nanoTime()
+            MASTER_MENU_MIN_WAIT_MS.milliseconds.wait()
+            var elapsedMs = maxOf(
+                MASTER_MENU_MIN_WAIT_MS,
+                (System.nanoTime() - minWaitStartNs) / 1_000_000L,
+            )
+
+            var iterations = 0
+            while (iterations < MASTER_MENU_MAX_ITERATIONS) {
+                iterations++
+                val iterStartNs = System.nanoTime()
+                val currentStrip = runCatching { stripRegion.getPattern("master-skill-probe") }.getOrNull()
+                if (currentStrip != null) {
+                    val stillMatchesBackground =
+                        currentStrip.findBestMatch(beforeStrip, MASTER_MENU_CHANGED_SIMILARITY) != null
+                    if (!stillMatchesBackground) {
+                        val previous = prevOpenedStrip
+                        if (previous != null && currentStrip.findBestMatch(previous, MASTER_MENU_SETTLED_SIMILARITY) != null) {
+                            currentStrip.close()
+                            return
+                        }
+                        previous?.close()
+                        prevOpenedStrip = currentStrip
+                    } else {
+                        currentStrip.close()
+                        prevOpenedStrip?.close()
+                        prevOpenedStrip = null
+                    }
+                }
+
+                val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
+                elapsedMs += workMs
+                val remainingMs = MASTER_MENU_MAX_WAIT_MS - elapsedMs
+                if (remainingMs <= 0L) {
+                    return
+                }
+                val sleepMs = maxOf(MASTER_MENU_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
+                val sleepStartNs = System.nanoTime()
+                sleepMs.milliseconds.wait()
+                elapsedMs += maxOf(sleepMs, (System.nanoTime() - sleepStartNs) / 1_000_000L)
+            }
+        } finally {
+            prevOpenedStrip?.close()
+            beforeStrip.close()
+        }
     }
 
     fun castMasterSkill(skill: Skill.Master, target: ServantTarget? = null) {
@@ -324,6 +456,17 @@ class Caster @Inject constructor(
     }
 
     companion object {
+        const val MASTER_MENU_MIN_WAIT_MS = 200L
+        const val MASTER_MENU_MAX_WAIT_MS = 1500L
+        const val MASTER_MENU_POLL_INTERVAL_MS = 100L
+        const val MASTER_MENU_MAX_ITERATIONS = 20
+        const val MASTER_MENU_CHANGED_SIMILARITY = 0.78
+        const val MASTER_MENU_SETTLED_SIMILARITY = 0.94
+
+        const val TARGET_DIALOG_MIN_WAIT_MS = 150L
+        const val TARGET_DIALOG_POLL_INTERVAL_MS = 80L
+        const val TARGET_DIALOG_MAX_ITERATIONS = 25
+
         const val ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS = 400L
         const val ORDER_CHANGE_EARLY_EXIT_POLL_INTERVAL_MS = 150L
         const val ORDER_CHANGE_EARLY_EXIT_MAX_ITERATIONS = 40
