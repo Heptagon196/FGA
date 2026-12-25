@@ -83,7 +83,7 @@ class AutoBattle @Inject constructor(
 
     class ExitException(val reason: ExitReason, val state: ExitState) : Exception(reason.cause)
 
-    private var isContinuing = false
+    internal var isContinuing = false
 
     // for tracking whether the story skip button could be visible in the current screen
     private var storySkipPossible = true
@@ -95,18 +95,26 @@ class AutoBattle @Inject constructor(
 
     private var isQuestClose = false
 
+    // Shortens only the next loop() poll interval (200ms vs 500ms) while chaining post-battle settlement screens.
+    private var fastSettlementLoop = false
+
+    // Ensures drop counting and drop screenshots run at most once per quest run even if MatRewards lingers.
+    private var dropsProcessedThisRun = false
+
     var inventoryFullHook: InventoryFullHook? = null
 
     override fun script(): Nothing {
         try {
             loop()
         } catch (e: BattleExitException) {
+            emitExitTrace(e.reason)
             throw ExitException(e.reason, makeExitState())
         } catch (_: ScriptAbortException) {
+            emitExitTrace(ExitReason.Abort)
             throw ExitException(ExitReason.Abort, makeExitState())
         } catch (e: Exception) {
             val reason = ExitReason.Unexpected(e)
-
+            emitExitTrace(reason)
             throw ExitException(reason, makeExitState())
         } finally {
             refill.autoDecrement()
@@ -175,6 +183,7 @@ class AutoBattle @Inject constructor(
             { battle.isIdle() } to {
                 storySkipPossible = false
                 isInBattle = true
+                dropsProcessedThisRun = false
                 battle.performBattle()
             },
             { isInMenu() } to { menu() },
@@ -207,9 +216,19 @@ class AutoBattle @Inject constructor(
                     .firstOrNull()
             }
 
-            actor?.invoke()
+            if (actor != null) {
+                fastSettlementLoop = false
+                actor.invoke()
+            } else {
+                fastSettlementLoop = false
+            }
 
-            0.5.seconds.wait()
+            val loopWait = if (fastSettlementLoop) {
+                SETTLEMENT_LOOP_WAIT_MS.milliseconds
+            } else {
+                DEFAULT_LOOP_WAIT_MS.milliseconds
+            }
+            loopWait.wait()
         }
     }
 
@@ -224,6 +243,7 @@ class AutoBattle @Inject constructor(
     private fun menu() {
         // In case the repeat loop breaks and we end up in menu (like withdrawing from quests)
         isContinuing = false
+        dropsProcessedThisRun = false
 
         if (isQuestClose) {
             // Ordeal Call
@@ -290,6 +310,7 @@ class AutoBattle @Inject constructor(
         }
 
         locations.scriptArea.center.click()
+        fastSettlementLoop = true
     }
 
     private fun isCeRewardDetails() = images[Images.CEDetails] in locations.resultCeRewardDetailsRegion
@@ -314,24 +335,41 @@ class AutoBattle @Inject constructor(
     /**
      * Clicks through the reward screens.
      */
-    private fun result() {
+    internal fun result() {
         isInBattle = false
-        locations.resultClick.click(
-            times = if (prefs.screenshotBond) 5 else 15,
-        )
+        if (prefs.screenshotBond) {
+            locations.resultClick.click(times = 5)
+        } else {
+            // 8 + 7 strategy (same 15-click cap): pay at most one extra clickWaitTime on slow devices
+            // while stopping early when Drops/Repeat/Friend already appears after the first 8 clicks.
+            locations.resultClick.click(times = RESULT_FIRST_BATCH_CLICKS)
+            val nextScreenReady = useSameSnapIn {
+                isInDropsScreen() || isRepeatScreen() || isFriendRequestScreen()
+            }
+            if (!nextScreenReady) {
+                locations.resultClick.click(times = RESULT_SECOND_BATCH_CLICKS)
+            }
+        }
         storySkipPossible = true
+        fastSettlementLoop = true
     }
 
     private fun isInDropsScreen() = images[Images.MatRewards] in locations.resultMatRewardsRegion
 
-    private fun dropScreen() {
+    internal fun dropScreen() {
         canScreenshotBondCE = false
 
-        ceDropsTracker.lookForCEDrops()
-        matTracker.parseMaterials()
-        screenshotDrops.screenshotDrops()
+        if (!dropsProcessedThisRun) {
+            useSameSnapIn {
+                ceDropsTracker.lookForCEDrops()
+                matTracker.parseMaterials()
+            }
+            screenshotDrops.screenshotDrops()
+            dropsProcessedThisRun = true
+        }
 
         locations.resultMatRewardsRegion.click()
+        fastSettlementLoop = true
     }
 
     private fun isInOrdealCallConfirmPodUseScreen(): Boolean =
@@ -359,10 +397,11 @@ class AutoBattle @Inject constructor(
 
     private fun isRepeatScreen() = findRepeatButton() != null
 
-    private fun repeatQuest() {
+    internal fun repeatQuest() {
         // Needed to show we don't need to enter the "StartQuest" function
         isContinuing = true
         storySkipPossible = false
+        dropsProcessedThisRun = false
 
         // Pressing Continue option after completing a quest, resetting the state as would occur in "Menu" function
         battle.resetState()
@@ -383,6 +422,7 @@ class AutoBattle @Inject constructor(
     private fun skipFriendRequestScreen() {
         // Friend request dialogue. Appears when non-friend support was selected this battle. Ofc it's defaulted not sending request.
         locations.resultFriendRequestRejectClick.click()
+        fastSettlementLoop = true
     }
 
     private fun isInInterludeEndScreen() = images[Images.Close] in locations.interludeEndScreenClose
@@ -404,26 +444,84 @@ class AutoBattle @Inject constructor(
         }
 
         locations.resultClick.click()
+        fastSettlementLoop = true
     }
 
     // Selections Support option
-    private fun support() {
+    fun support() {
         canScreenshotBondCE = false
 
         support.selectSupport()
 
         if (!isContinuing) {
-            4.seconds.wait()
+            // Low-burden early-exit with progressive backoff up to 6.0s safety ceiling
+            // (at most 5 captures across 6.0s on blank screens, well under FgaScriptSessionTest captureLimit=16).
+            var partyElapsedMs = 0L
+            val partyReady = waitUntilOrTimeout(
+                minWaitMs = FIRST_RUN_PARTY_MIN_WAIT_MS,
+                maxWaitMs = FIRST_RUN_PARTY_MAX_WAIT_MS,
+                pollIntervalsMs = FIRST_RUN_PARTY_POLL_INTERVALS_MS,
+                maxIterations = FIRST_RUN_PARTY_MAX_ITERATIONS,
+                onElapsed = { partyElapsedMs = it },
+            ) {
+                useSameSnapIn {
+                    !isInSupport() && images[Images.SelectedParty] in locations.selectedPartyRegion
+                }
+            }
+            if (!partyReady) {
+                emitTrace(
+                    category = "farming",
+                    action = "first_run_party_timeout",
+                    detail = "elapsedMs=$partyElapsedMs",
+                    elapsedMs = partyElapsedMs,
+                    isSevere = true,
+                )
+            }
+
             startQuest()
 
-            // Wait timer till battle starts.
-            // Uses less battery to wait than to search for images for a few seconds.
-            // Adjust according to device.
-            5.seconds.wait()
+            // Wait timer till battle starts (progressive backoff up to 8.0s safety ceiling, at most 6 captures).
+            var battleLoadElapsedMs = 0L
+            val battleReady = waitUntilOrTimeout(
+                minWaitMs = FIRST_RUN_BATTLE_LOAD_MIN_WAIT_MS,
+                maxWaitMs = FIRST_RUN_BATTLE_LOAD_MAX_WAIT_MS,
+                pollIntervalsMs = FIRST_RUN_BATTLE_LOAD_POLL_INTERVALS_MS,
+                maxIterations = FIRST_RUN_BATTLE_LOAD_MAX_ITERATIONS,
+                onElapsed = { battleLoadElapsedMs = it },
+            ) {
+                useSameSnapIn {
+                    battle.isIdle() || needsToStorySkip() || connectionRetry.needsToRetry()
+                }
+            }
+            if (!battleReady) {
+                emitTrace(
+                    category = "farming",
+                    action = "first_run_battle_load_timeout",
+                    detail = "elapsedMs=$battleLoadElapsedMs",
+                    elapsedMs = battleLoadElapsedMs,
+                    isSevere = true,
+                )
+            }
         } else {
             // Repeat quests skip Party Selection and transition directly from Support to Battle;
-            // allow the Support screen to fade out so the main loop does not re-enter support().
-            2.seconds.wait()
+            // exit as soon as the Support screen fades out (progressive backoff up to 3.5s safety ceiling).
+            var repeatElapsedMs = 0L
+            val supportFaded = waitUntilOrTimeout(
+                minWaitMs = REPEAT_SUPPORT_MIN_WAIT_MS,
+                maxWaitMs = REPEAT_SUPPORT_MAX_WAIT_MS,
+                pollIntervalsMs = REPEAT_SUPPORT_POLL_INTERVALS_MS,
+                maxIterations = REPEAT_SUPPORT_MAX_ITERATIONS,
+                onElapsed = { repeatElapsedMs = it },
+            ) { !isInSupport() }
+            if (!supportFaded) {
+                emitTrace(
+                    category = "farming",
+                    action = "repeat_support_timeout",
+                    detail = "elapsedMs=$repeatElapsedMs",
+                    elapsedMs = repeatElapsedMs,
+                    isSevere = true,
+                )
+            }
         }
     }
 
@@ -488,8 +586,10 @@ class AutoBattle @Inject constructor(
      */
     fun observePartyConfirmPrior() {
         val hook = servantTracker.visionHook ?: return
-        val accumulated = linkedSetOf<String>()
-        var prevResolvedSlots = -1
+        servantTracker.clearObservedPartyPrior()
+        val slotMap = linkedMapOf<Int, String>()
+        var fallbackEntityIds: Set<String> = emptySet()
+        var prevSlotSnapshot: Map<Int, String>? = null
         for (attempt in 0..PARTY_CONFIRM_MAX_RETRIES) {
             val obs = runCatching {
                 useColor {
@@ -501,20 +601,46 @@ class AutoBattle @Inject constructor(
                 }
             }.getOrNull() ?: return
 
-            accumulated.addAll(obs.resolvedEntityIds)
+            val currentSlotSnapshot = if (obs.slotEntityIds.isNotEmpty()) {
+                val overlappingConflict = obs.slotEntityIds.any { (slot, id) ->
+                    val existing = slotMap[slot]
+                    existing != null && existing != id
+                }
+                if (overlappingConflict) {
+                    slotMap.clear()
+                }
+                slotMap.putAll(obs.slotEntityIds)
+                obs.slotEntityIds.toMap()
+            } else {
+                fallbackEntityIds = obs.resolvedEntityIds.toCollection(linkedSetOf())
+                obs.resolvedEntityIds
+                    .sorted()
+                    .withIndex()
+                    .associate { (idx, id) -> -(idx + 1) to id }
+            }
+
             val allLoaded = obs.resolvedSlots >= 6
             val settledSubset = attempt >= 1 &&
                 obs.resolvedSlots >= obs.nonBlankSlots &&
                 obs.resolvedSlots >= 3 &&
-                obs.resolvedSlots <= prevResolvedSlots
+                currentSlotSnapshot.isNotEmpty() &&
+                currentSlotSnapshot == prevSlotSnapshot
+            if (settledSubset && obs.slotEntityIds.isNotEmpty()) {
+                slotMap.keys.retainAll(currentSlotSnapshot.keys)
+            }
             if (allLoaded || settledSubset || attempt == PARTY_CONFIRM_MAX_RETRIES) {
                 break
             }
-            prevResolvedSlots = obs.resolvedSlots
+            prevSlotSnapshot = currentSlotSnapshot
             PARTY_CONFIRM_RETRY_DELAY_MS.milliseconds.wait()
         }
-        if (accumulated.size >= 2) {
-            servantTracker.observePartyConfirmPrior(accumulated)
+        val finalEntityIds = if (slotMap.isNotEmpty()) {
+            slotMap.values.toCollection(linkedSetOf())
+        } else {
+            fallbackEntityIds
+        }
+        if (finalEntityIds.size >= 2) {
+            servantTracker.observePartyConfirmPrior(finalEntityIds)
         }
     }
 
@@ -534,18 +660,54 @@ class AutoBattle @Inject constructor(
         )
     }
 
-    private fun afterSelectingQuest() {
-        // delay so refill with copper is not disturbed
-        2.5.seconds.wait()
-
+    fun afterSelectingQuest() {
+        // Low-burden early-exit with progressive backoff up to 4.5s safety ceiling:
+        // keep 400ms minimum delay, then exit early ONLY when Support / InventoryFull / Ordeal Call screens appear.
+        // Never early-exit immediately on Stamina (SQ icon at top of list) because Copper apple scrolling needs
+        // the full 2.5s settling delay; once Stamina is seen, wait out the remaining copper-safe delay directly
+        // without extra polling captures before invoking refill.refill().
         var closeScreen = false
         var inventoryFull = false
         var confirmPodUsage = false
+        var staminaVisible = false
+        var supportVisible = false
+        var elapsedMs = 0L
 
-        useSameSnapIn {
-            closeScreen = isInOrdealCallOutOfPodsScreen()
-            inventoryFull = isInventoryFull()
-            confirmPodUsage = isInOrdealCallConfirmPodUseScreen()
+        val matchedEarly = waitUntilOrTimeout(
+            minWaitMs = AFTER_QUEST_MIN_WAIT_MS,
+            maxWaitMs = AFTER_QUEST_MAX_WAIT_MS,
+            pollIntervalsMs = AFTER_QUEST_POLL_INTERVALS_MS,
+            maxIterations = AFTER_QUEST_MAX_ITERATIONS,
+            onElapsed = { elapsedMs = it },
+        ) {
+            useSameSnapIn {
+                closeScreen = isInOrdealCallOutOfPodsScreen()
+                inventoryFull = isInventoryFull()
+                confirmPodUsage = isInOrdealCallConfirmPodUseScreen()
+                staminaVisible = refill.isStaminaScreenVisible()
+                supportVisible = isInSupport()
+            }
+            closeScreen || inventoryFull || confirmPodUsage || supportVisible || staminaVisible
+        }
+
+        if (staminaVisible && !closeScreen && !inventoryFull && !confirmPodUsage && !supportVisible) {
+            val remainingCopperSafeMs = (AFTER_QUEST_COPPER_SAFE_WAIT_MS - elapsedMs).coerceAtLeast(0L)
+            if (remainingCopperSafeMs > 0L) {
+                remainingCopperSafeMs.milliseconds.wait(applyMultiplier = true)
+            }
+        } else if (!matchedEarly) {
+            emitTrace(
+                category = "farming",
+                action = "after_quest_timeout",
+                detail = "elapsedMs=$elapsedMs",
+                elapsedMs = elapsedMs,
+                isSevere = true,
+            )
+            useSameSnapIn {
+                closeScreen = isInOrdealCallOutOfPodsScreen()
+                inventoryFull = isInventoryFull()
+                confirmPodUsage = isInOrdealCallConfirmPodUseScreen()
+            }
         }
 
         when {
@@ -557,13 +719,134 @@ class AutoBattle @Inject constructor(
                 }
             }
             confirmPodUsage -> locations.ordealCallConfirmPodUseRegion.center.click()
+            supportVisible && !staminaVisible -> return
         }
 
         refill.refill()
     }
 
+    private fun emitExitTrace(reason: ExitReason) {
+        val isSevere = when (reason) {
+            is ExitReason.LimitRuns,
+            ExitReason.StopAfterThisRun,
+            is ExitReason.LimitCEs,
+            is ExitReason.LimitMaterials,
+            ExitReason.CEGet,
+            ExitReason.FirstClearRewards,
+            ExitReason.Abort,
+            -> false
+            else -> true
+        }
+        val detail = buildString {
+            append("reason=")
+            append(reason::class.simpleName ?: reason.toString())
+            reason.cause?.let { cause ->
+                append(" cause=")
+                append(cause::class.simpleName)
+                cause.message?.take(160)?.let { msg ->
+                    append(": ")
+                    append(msg)
+                }
+            }
+        }
+        emitTrace(
+            category = "lifecycle",
+            action = "exit",
+            detail = detail,
+            isSevere = isSevere,
+        )
+    }
+
+    private fun emitTrace(
+        category: String,
+        action: String,
+        detail: String = "",
+        elapsedMs: Long? = null,
+        isSevere: Boolean = false,
+    ) {
+        runCatching {
+            servantTracker.visionHook?.onTraceEvent(
+                category = category,
+                action = action,
+                detail = detail,
+                elapsedMs = elapsedMs,
+                isSevere = isSevere,
+            )
+        }
+    }
+
+    private fun waitUntilOrTimeout(
+        minWaitMs: Long,
+        maxWaitMs: Long,
+        pollIntervalsMs: LongArray,
+        maxIterations: Int = FARMING_POLL_MAX_ITERATIONS,
+        onElapsed: (Long) -> Unit = {},
+        condition: () -> Boolean,
+    ): Boolean {
+        if (minWaitMs > 0L) {
+            minWaitMs.milliseconds.wait(applyMultiplier = true)
+        }
+        var elapsedMs = minWaitMs
+        onElapsed(elapsedMs)
+
+        var iterations = 0
+        while (iterations < maxIterations && elapsedMs < maxWaitMs) {
+            iterations++
+            if (condition()) {
+                onElapsed(elapsedMs)
+                return true
+            }
+            val remainingMs = maxWaitMs - elapsedMs
+            if (remainingMs <= 0L) {
+                onElapsed(elapsedMs)
+                return false
+            }
+            val intervalMs = pollIntervalsMs[(iterations - 1).coerceAtMost(pollIntervalsMs.lastIndex)]
+            val sleepMs = intervalMs.coerceAtMost(remainingMs)
+            sleepMs.milliseconds.wait(applyMultiplier = true)
+            elapsedMs += sleepMs
+            onElapsed(elapsedMs)
+        }
+        if (elapsedMs < maxWaitMs) {
+            val remainingMs = maxWaitMs - elapsedMs
+            remainingMs.milliseconds.wait(applyMultiplier = true)
+            elapsedMs += remainingMs
+            onElapsed(elapsedMs)
+        }
+        return false
+    }
+
     companion object {
         const val PARTY_CONFIRM_MAX_RETRIES = 2
         const val PARTY_CONFIRM_RETRY_DELAY_MS = 250L
+
+        const val DEFAULT_LOOP_WAIT_MS = 500L
+        const val SETTLEMENT_LOOP_WAIT_MS = 200L
+
+        const val RESULT_FIRST_BATCH_CLICKS = 8
+        const val RESULT_SECOND_BATCH_CLICKS = 7
+
+        const val AFTER_QUEST_MIN_WAIT_MS = 400L
+        const val AFTER_QUEST_COPPER_SAFE_WAIT_MS = 2500L
+        const val AFTER_QUEST_MAX_WAIT_MS = 4500L
+        val AFTER_QUEST_POLL_INTERVALS_MS = longArrayOf(150L, 350L, 800L, 1400L, 1400L)
+        const val AFTER_QUEST_MAX_ITERATIONS = 8
+
+        const val FIRST_RUN_PARTY_MIN_WAIT_MS = 500L
+        const val FIRST_RUN_PARTY_MAX_WAIT_MS = 6000L
+        val FIRST_RUN_PARTY_POLL_INTERVALS_MS = longArrayOf(200L, 500L, 1200L, 1800L, 1800L)
+        const val FIRST_RUN_PARTY_MAX_ITERATIONS = 8
+
+        const val FIRST_RUN_BATTLE_LOAD_MIN_WAIT_MS = 400L
+        const val FIRST_RUN_BATTLE_LOAD_MAX_WAIT_MS = 8000L
+        val FIRST_RUN_BATTLE_LOAD_POLL_INTERVALS_MS = longArrayOf(400L, 600L, 1000L, 1500L, 2000L, 2100L)
+        const val FIRST_RUN_BATTLE_LOAD_MAX_ITERATIONS = 8
+
+        const val REPEAT_SUPPORT_MIN_WAIT_MS = 350L
+        const val REPEAT_SUPPORT_MAX_WAIT_MS = 3500L
+        val REPEAT_SUPPORT_POLL_INTERVALS_MS = longArrayOf(150L, 350L, 800L, 1850L)
+        const val REPEAT_SUPPORT_MAX_ITERATIONS = 7
+
+        const val FARMING_POLL_MAX_ITERATIONS = 8
     }
 }

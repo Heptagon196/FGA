@@ -93,7 +93,14 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
             }
 
             val supportFieldSlot = servantTracker.supportFieldSlot
-            val skipUpfrontSupportTemplate = activeVisionHook.handlesSupportBadgeInternally
+            val frontlineComplete = servantTracker.deployed.isNotEmpty() &&
+                frontlineLocks.size >= servantTracker.deployed.size
+            val frontlineEntityIds = frontlineLocks.values.mapNotNull { servantTracker.resolveLockEntityId(it) }
+            val hasDuplicateFrontlineEntity = frontlineEntityIds.size < frontlineLocks.size ||
+                frontlineEntityIds.toSet().size < frontlineEntityIds.size
+            val skipUpfrontSupportTemplate = activeVisionHook.handlesSupportBadgeInternally &&
+                frontlineComplete &&
+                !hasDuplicateFrontlineEntity
             val supportBadgeFaces: Set<CommandCard.Face> = if (supportFieldSlot != null && !skipUpfrontSupportTemplate) {
                 CommandCard.Face.list.filterTo(linkedSetOf()) { face ->
                     images[Images.Support] in locations.attack.supportCheckRegion(face)

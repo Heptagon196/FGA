@@ -86,45 +86,61 @@ class Battle @Inject constructor(
         locations.battle.screenCheckRegion.waitVanish(images[Images.BattleScreen], 5.seconds)
 
         val hook = servantTracker.visionHook
-        val maxWaitMs = prefs.waitBeforeCards.inWholeMilliseconds
-        if (hook == null || maxWaitMs <= CARD_EARLY_EXIT_MIN_WAIT_MS) {
+        val configuredWaitMs = prefs.waitBeforeCards.inWholeMilliseconds
+        if (hook == null || configuredWaitMs <= CARD_EARLY_EXIT_MIN_WAIT_MS) {
             prefs.waitBeforeCards.wait()
             return card.readCommandCards()
         }
+        val maxWaitMs = maxOf(configuredWaitMs, CARD_EARLY_EXIT_SAFETY_CEILING_MS)
 
         // Low-burden early-exit polling: skip unavoidable flip-in animation (400ms), then gate
-        // full card parsing behind a <1ms pixel check with adaptive serial intervals capped at waitBeforeCards.
-        val minWaitStartNs = System.nanoTime()
+        // full card parsing behind positive CardSelectionBack (when available) + <1ms visual settle
+        // check, respecting waitMultiplier cleanly via logical budget against the 2x safety ceiling.
         CARD_EARLY_EXIT_MIN_WAIT_MS.milliseconds.wait()
-        var elapsedMs = maxOf(
-            CARD_EARLY_EXIT_MIN_WAIT_MS,
-            (System.nanoTime() - minWaitStartNs) / 1_000_000L,
-        )
+        var elapsedMs = CARD_EARLY_EXIT_MIN_WAIT_MS
 
+        val checkSelectionBack = images.hasServerImage(Images.CardSelectionBack)
         val requireResolvedServants = !prefs.skipServantFaceCardCheck &&
             servantTracker.frontlineVisionLocks.isNotEmpty()
-        var lastParsed: List<ParsedCard>? = null
+        val maxIterations = maxOf(
+            CARD_EARLY_EXIT_MAX_ITERATIONS,
+            (maxWaitMs / CARD_EARLY_EXIT_POLL_INTERVAL_MS).toInt() + 2,
+        )
         var iterations = 0
-        while (iterations < CARD_EARLY_EXIT_MAX_ITERATIONS) {
+        while (iterations < maxIterations) {
             iterations++
             val iterStartNs = System.nanoTime()
             val visuallySettled = runCatching {
                 useColor {
                     useSameSnapIn {
-                        locations.scriptArea.getPattern("battle-vision-cards-settled").use { screenshot ->
-                            hook.areBigCardsVisuallySettled(screenshot)
+                        val backVisible = !checkSelectionBack ||
+                            locations.attack.selectionBackRegion.exists(images[Images.CardSelectionBack])
+                        if (!backVisible) {
+                            false
+                        } else {
+                            locations.scriptArea.getPattern("battle-vision-cards-settled").use { screenshot ->
+                                hook.areBigCardsVisuallySettled(screenshot)
+                            }
                         }
                     }
                 }
-            }.getOrDefault(true)
+            }.getOrDefault(false)
 
             if (visuallySettled) {
                 servantTracker.clearAttackCardCache()
                 val parsed = card.readCommandCards()
-                lastParsed = parsed
-                val allTypesKnown = parsed.size == 5 && parsed.all { it.type != CardTypeEnum.Unknown }
-                val allServantsKnown = !requireResolvedServants || parsed.all { it.servant != TeamSlot.Unknown }
+                val allTypesKnown = parsed.size == 5 &&
+                    parsed.all { it.isStunned || it.type != CardTypeEnum.Unknown }
+                val allServantsKnown = !requireResolvedServants ||
+                    parsed.all { it.isStunned || it.servant != TeamSlot.Unknown }
                 if (allTypesKnown && allServantsKnown) {
+                    hook.onTraceEvent(
+                        category = "attack_cards",
+                        action = "early_exit",
+                        detail = "iterations=$iterations",
+                        elapsedMs = elapsedMs,
+                        isSevere = false,
+                    )
                     return parsed
                 }
             }
@@ -136,12 +152,28 @@ class Battle @Inject constructor(
                 break
             }
             val sleepMs = maxOf(CARD_EARLY_EXIT_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
-            val sleepStartNs = System.nanoTime()
             sleepMs.milliseconds.wait()
-            elapsedMs += maxOf(sleepMs, (System.nanoTime() - sleepStartNs) / 1_000_000L)
+            elapsedMs += sleepMs
         }
 
-        return lastParsed ?: card.readCommandCards()
+        // Never return a stale partial frame on timeout: emit severe trace + clear cached NPs and capture a fresh final parse.
+        val timeoutSnap = runCatching {
+            useColor { locations.scriptArea.getPattern("battle-vision-cards-timeout") }
+        }.getOrNull()
+        try {
+            hook.onTraceEvent(
+                category = "attack_cards",
+                action = "timeout",
+                detail = "maxWaitMs=$maxWaitMs,iterations=$iterations",
+                elapsedMs = elapsedMs,
+                isSevere = true,
+                screenshot = timeoutSnap,
+            )
+        } finally {
+            timeoutSnap?.close()
+        }
+        servantTracker.clearAttackCardCache()
+        return card.readCommandCards()
     }
 
     fun performBattle() {
@@ -219,5 +251,6 @@ class Battle @Inject constructor(
         const val CARD_EARLY_EXIT_MIN_WAIT_MS = 400L
         const val CARD_EARLY_EXIT_POLL_INTERVAL_MS = 120L
         const val CARD_EARLY_EXIT_MAX_ITERATIONS = 30
+        const val CARD_EARLY_EXIT_SAFETY_CEILING_MS = 4000L
     }
 }
