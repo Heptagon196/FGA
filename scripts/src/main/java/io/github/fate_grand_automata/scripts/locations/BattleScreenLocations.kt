@@ -102,8 +102,11 @@ class BattleScreenLocations @Inject constructor(
     val extraInfoWindowCloseClick = Location(-300, 940).xFromRight()
     val skillUseRegion = Region(-210, 320, 420, 85).xFromCenter()
 
-    /** Center-screen modal region covering servant target & multi-choice skill dialogs for 2-frame settle detection. */
-    val skillTargetModalRegion = Region(-500, 350, 1000, 450).xFromCenter()
+    /**
+     * Center-screen modal region covering all standard servant target (`A: -580 .. C: +660`, `Y: 880`)
+     * and multi-choice / special target (`Choice3OptionC: +670`, `Y: 880`) buttons for 2-frame settle detection.
+     */
+    val skillTargetModalRegion = Region(-740, 350, 1480, 620).xFromCenter()
 
     fun servantOpenDetailsClick(slot: FieldSlot) = Location(locate(slot.skill2()).x, 810)
 

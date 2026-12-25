@@ -101,6 +101,10 @@ class AutoBattle @Inject constructor(
     // Ensures drop counting and drop screenshots run at most once per quest run even if MatRewards lingers.
     private var dropsProcessedThisRun = false
 
+    // Tracks whether a quest was just selected and neither Support nor Battle has appeared yet,
+    // so loop() can recover a late-popping AP refill dialog without falsely triggering elsewhere.
+    internal var awaitingPostQuestScreen = false
+
     var inventoryFullHook: InventoryFullHook? = null
 
     override fun script(): Nothing {
@@ -175,12 +179,13 @@ class AutoBattle @Inject constructor(
         averageTurnsPerRun = state.averageTurnsPerRun,
     )
 
-    private fun loop(): Nothing {
+    private val loopScreens: Map<() -> Boolean, () -> Unit> by lazy {
         // a map of validators and associated actions
         // if the validator function evaluates to true, the associated action function is called
-        val screens: Map<() -> Boolean, () -> Unit> = mapOf(
+        mapOf(
             { connectionRetry.needsToRetry() } to { connectionRetry.retry() },
             { battle.isIdle() } to {
+                awaitingPostQuestScreen = false
                 storySkipPossible = false
                 isInBattle = true
                 dropsProcessedThisRun = false
@@ -193,6 +198,10 @@ class AutoBattle @Inject constructor(
             { isInDropsScreen() } to { dropScreen() },
             { isInQuestRewardScreen() } to { questReward() },
             { isInSupport() } to { support() },
+            { awaitingPostQuestScreen && refill.isStaminaScreenVisible() } to {
+                awaitingPostQuestScreen = false
+                refill.refill()
+            },
             { isRepeatScreen() } to { repeatQuest() },
             { isInOrdealCallOutOfPodsScreen() } to { ordealCallOutOfPods() },
             { isInInterludeEndScreen() } to { locations.interludeCloseClick.click() },
@@ -205,23 +214,30 @@ class AutoBattle @Inject constructor(
             { isRankUp() } to { locations.middleOfScreenClick.click() },
             { isBetweenWaves() } to { locations.battle.battleSafeMiddleOfScreenClick.click() },
         )
+    }
 
+    internal fun pollScreensOnce(): Boolean {
+        val actor = useSameSnapIn {
+            loopScreens
+                .asSequence()
+                .filter { (validator, _) -> validator() }
+                .map { (_, actor) -> actor }
+                .firstOrNull()
+        }
+
+        if (actor != null) {
+            fastSettlementLoop = false
+            actor.invoke()
+            return true
+        }
+        fastSettlementLoop = false
+        return false
+    }
+
+    private fun loop(): Nothing {
         // Loop through SCREENS until a Validator returns true
         while (true) {
-            val actor = useSameSnapIn {
-                screens
-                    .asSequence()
-                    .filter { (validator, _) -> validator() }
-                    .map { (_, actor) -> actor }
-                    .firstOrNull()
-            }
-
-            if (actor != null) {
-                fastSettlementLoop = false
-                actor.invoke()
-            } else {
-                fastSettlementLoop = false
-            }
+            pollScreensOnce()
 
             val loopWait = if (fastSettlementLoop) {
                 SETTLEMENT_LOOP_WAIT_MS.milliseconds
@@ -242,6 +258,7 @@ class AutoBattle @Inject constructor(
      */
     private fun menu() {
         // In case the repeat loop breaks and we end up in menu (like withdrawing from quests)
+        awaitingPostQuestScreen = false
         isContinuing = false
         dropsProcessedThisRun = false
 
@@ -399,6 +416,7 @@ class AutoBattle @Inject constructor(
 
     internal fun repeatQuest() {
         // Needed to show we don't need to enter the "StartQuest" function
+        awaitingPostQuestScreen = false
         isContinuing = true
         storySkipPossible = false
         dropsProcessedThisRun = false
@@ -449,6 +467,7 @@ class AutoBattle @Inject constructor(
 
     // Selections Support option
     fun support() {
+        awaitingPostQuestScreen = false
         canScreenshotBondCE = false
 
         support.selectSupport()
@@ -456,7 +475,12 @@ class AutoBattle @Inject constructor(
         if (!isContinuing) {
             // Low-burden early-exit with progressive backoff up to 6.0s safety ceiling
             // (at most 5 captures across 6.0s on blank screens, well under FgaScriptSessionTest captureLimit=16).
+            // Note: Images.StartQuest is the Ordeal Call pod-confirm dialog button (not the Party Confirm button),
+            // so normal parties early-exit via SelectedParty while restricted/Grand parties fall back safely
+            // after timeout—aborting startQuest() if we are still on Support or another screen appeared.
             var partyElapsedMs = 0L
+            var stillInSupport = false
+            var unexpectedScreen = false
             val partyReady = waitUntilOrTimeout(
                 minWaitMs = FIRST_RUN_PARTY_MIN_WAIT_MS,
                 maxWaitMs = FIRST_RUN_PARTY_MAX_WAIT_MS,
@@ -465,8 +489,32 @@ class AutoBattle @Inject constructor(
                 onElapsed = { partyElapsedMs = it },
             ) {
                 useSameSnapIn {
-                    !isInSupport() && images[Images.SelectedParty] in locations.selectedPartyRegion
+                    val inSupport = isInSupport()
+                    stillInSupport = inSupport
+                    if (inSupport) {
+                        unexpectedScreen = false
+                        false
+                    } else if (images[Images.SelectedParty] in locations.selectedPartyRegion) {
+                        unexpectedScreen = false
+                        true
+                    } else {
+                        unexpectedScreen = connectionRetry.needsToRetry() ||
+                            battle.isIdle() ||
+                            isInMenu() ||
+                            needsToStorySkip()
+                        unexpectedScreen
+                    }
                 }
+            }
+            if (unexpectedScreen || (!partyReady && stillInSupport)) {
+                emitTrace(
+                    category = "farming",
+                    action = "first_run_party_aborted",
+                    detail = "elapsedMs=$partyElapsedMs,stillInSupport=$stillInSupport,unexpectedScreen=$unexpectedScreen",
+                    elapsedMs = partyElapsedMs,
+                    isSevere = true,
+                )
+                return
             }
             if (!partyReady) {
                 emitTrace(
@@ -671,6 +719,7 @@ class AutoBattle @Inject constructor(
         var confirmPodUsage = false
         var staminaVisible = false
         var supportVisible = false
+        var battleVisible = false
         var elapsedMs = 0L
 
         val matchedEarly = waitUntilOrTimeout(
@@ -686,11 +735,12 @@ class AutoBattle @Inject constructor(
                 confirmPodUsage = isInOrdealCallConfirmPodUseScreen()
                 staminaVisible = refill.isStaminaScreenVisible()
                 supportVisible = isInSupport()
+                battleVisible = battle.isIdle()
             }
-            closeScreen || inventoryFull || confirmPodUsage || supportVisible || staminaVisible
+            closeScreen || inventoryFull || confirmPodUsage || supportVisible || battleVisible || staminaVisible
         }
 
-        if (staminaVisible && !closeScreen && !inventoryFull && !confirmPodUsage && !supportVisible) {
+        if (staminaVisible && !closeScreen && !inventoryFull && !confirmPodUsage && !supportVisible && !battleVisible) {
             val remainingCopperSafeMs = (AFTER_QUEST_COPPER_SAFE_WAIT_MS - elapsedMs).coerceAtLeast(0L)
             if (remainingCopperSafeMs > 0L) {
                 remainingCopperSafeMs.milliseconds.wait(applyMultiplier = true)
@@ -707,22 +757,32 @@ class AutoBattle @Inject constructor(
                 closeScreen = isInOrdealCallOutOfPodsScreen()
                 inventoryFull = isInventoryFull()
                 confirmPodUsage = isInOrdealCallConfirmPodUseScreen()
+                supportVisible = isInSupport()
+                battleVisible = battle.isIdle()
             }
         }
 
         when {
-            closeScreen -> throw BattleExitException(ExitReason.LimitRuns(state.runs))
+            closeScreen -> {
+                awaitingPostQuestScreen = false
+                throw BattleExitException(ExitReason.LimitRuns(state.runs))
+            }
             inventoryFull -> {
+                awaitingPostQuestScreen = false
                 when (inventoryFullHook?.tryHandleInventoryFull()) {
                     InventoryFullHookResult.Handled -> return
                     else -> throw BattleExitException(ExitReason.InventoryFull)
                 }
             }
             confirmPodUsage -> locations.ordealCallConfirmPodUseRegion.center.click()
-            supportVisible && !staminaVisible -> return
+            (supportVisible || battleVisible) && !staminaVisible -> {
+                awaitingPostQuestScreen = false
+                return
+            }
         }
 
         refill.refill()
+        awaitingPostQuestScreen = !supportVisible && !battleVisible
     }
 
     private fun emitExitTrace(reason: ExitReason) {

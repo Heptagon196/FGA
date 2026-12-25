@@ -4,6 +4,7 @@ import io.github.fate_grand_automata.scripts.IFgoAutomataApi
 import io.github.fate_grand_automata.scripts.Images
 import io.github.fate_grand_automata.scripts.ScriptNotify
 import io.github.fate_grand_automata.scripts.entrypoints.AutoBattle
+import io.github.fate_grand_automata.scripts.entrypoints.isInSupport
 import io.github.fate_grand_automata.scripts.enums.RefillResourceEnum
 import io.github.lib_automata.Pattern
 import io.github.lib_automata.dagger.ScriptScope
@@ -29,41 +30,25 @@ class Refill @Inject constructor(api: IFgoAutomataApi) : IFgoAutomataApi by api 
         if (perServerConfigPref.resources.isNotEmpty() &&
             timesRefilled < perServerConfigPref.currentAppleCount
         ) {
-            // Click scrollbar first (waiting 250ms for Copper scroll to settle at bottom), then snapshot
-            // staminaOkRegion right before clicking the last resource so we can positively detect the
-            // confirmation OK modal appearing and settling across 2 frames instead of relying on Stamina icon.
-            var beforeOk: Pattern? = null
-            try {
-                val resources = perServerConfigPref.resources
-                resources.forEachIndexed { index, resource ->
-                    val locs = locations.locate(resource)
-                    val isLastResource = index == resources.lastIndex
-                    if (locs.size >= 2) {
-                        locs[0].click()
-                        if (resource == RefillResourceEnum.Copper) {
-                            REFILL_COPPER_SCROLL_WAIT_MS.milliseconds.wait(applyMultiplier = true)
-                        }
-                        if (isLastResource) {
-                            beforeOk = runCatching {
-                                locations.staminaOkRegion.getPattern("refill-ok-before")
-                            }.getOrNull()
-                        }
-                        for (i in 1 until locs.size) {
-                            locs[i].click()
-                        }
-                    } else if (locs.isNotEmpty()) {
-                        if (isLastResource) {
-                            beforeOk = runCatching {
-                                locations.staminaOkRegion.getPattern("refill-ok-before")
-                            }.getOrNull()
-                        }
-                        locs.forEach { it.click() }
+            val resources = perServerConfigPref.resources
+            val shouldClickOk = if (resources.size == 1) {
+                clickResourceAndWaitForConfirm(resources[0])
+                true
+            } else {
+                // Multi-resource safety: iterate resources one by one and stop immediately as soon as
+                // an earlier resource opens the confirm modal so higher-value resources (e.g. SQ) are never clicked.
+                var confirmed = false
+                for (resource in resources) {
+                    if (clickResourceAndWaitForConfirm(resource)) {
+                        confirmed = true
+                        break
                     }
                 }
+                confirmed
+            }
 
-                waitForRefillConfirmModal(beforeOk)
-            } finally {
-                beforeOk?.close()
+            if (!shouldClickOk) {
+                return
             }
 
             locations.staminaOkClick.click()
@@ -77,7 +62,9 @@ class Refill @Inject constructor(api: IFgoAutomataApi) : IFgoAutomataApi by api 
                 pollIntervalsMs = REFILL_POST_OK_POLL_INTERVALS_MS,
                 maxIterations = REFILL_POST_OK_MAX_PROBES,
             ) {
-                locations.support.screenCheckRegion.exists(images[Images.SupportScreen], similarity = 0.85)
+                useSameSnapIn {
+                    isInSupport()
+                }
             }
         } else if (perServerConfigPref.waitForAPRegen) {
             locations.staminaCloseClick.click()
@@ -87,6 +74,39 @@ class Refill @Inject constructor(api: IFgoAutomataApi) : IFgoAutomataApi by api 
             60.seconds.wait()
         } else {
             throw AutoBattle.BattleExitException(AutoBattle.ExitReason.APRanOut)
+        }
+    }
+
+    private fun clickResourceAndWaitForConfirm(resource: RefillResourceEnum): Boolean {
+        // Click scrollbar first (waiting 250ms for Copper scroll to settle at bottom), then snapshot
+        // staminaOkRegion right before clicking the resource so we can positively detect the
+        // confirmation OK modal appearing and settling across 2 consecutive frames instead of relying on Stamina icon.
+        var beforeOk: Pattern? = null
+        try {
+            val locs = locations.locate(resource)
+            if (locs.size >= 2) {
+                locs[0].click()
+                if (resource == RefillResourceEnum.Copper) {
+                    REFILL_COPPER_SCROLL_WAIT_MS.milliseconds.wait(applyMultiplier = true)
+                }
+                beforeOk = runCatching {
+                    locations.staminaOkRegion.getPattern("refill-ok-before")
+                }.getOrNull()
+                for (i in 1 until locs.size) {
+                    locs[i].click()
+                }
+            } else if (locs.isNotEmpty()) {
+                beforeOk = runCatching {
+                    locations.staminaOkRegion.getPattern("refill-ok-before")
+                }.getOrNull()
+                locs.forEach { it.click() }
+            } else {
+                return false
+            }
+
+            return waitForRefillConfirmModal(beforeOk)
+        } finally {
+            beforeOk?.close()
         }
     }
 
@@ -114,25 +134,41 @@ class Refill @Inject constructor(api: IFgoAutomataApi) : IFgoAutomataApi by api 
                     break
                 }
 
-                val changedFromBefore = currOk.findBestMatch(beforeOk, REFILL_CONFIRM_BEFORE_SIMILARITY) == null
-                val justTransitioned: Boolean
-                if (changedFromBefore) {
-                    val prev = prevChangedOk
-                    if (prev != null && currOk.findBestMatch(prev, REFILL_CONFIRM_SETTLE_SIMILARITY) != null) {
+                var currOkOwnedByPrev = false
+                var justTransitioned = false
+                var shouldBreak = false
+                try {
+                    val stillMatchesBefore =
+                        currOk.findBestMatch(beforeOk, REFILL_CONFIRM_BEFORE_SIMILARITY) != null
+                    if (!stillMatchesBefore) {
+                        val prev = prevChangedOk
+                        if (prev != null && currOk.findBestMatch(prev, REFILL_CONFIRM_SETTLE_SIMILARITY) != null) {
+                            settled = true
+                            shouldBreak = true
+                        } else {
+                            justTransitioned = prev == null
+                            prevChangedOk = null
+                            prev?.close()
+                            prevChangedOk = currOk
+                            currOkOwnedByPrev = true
+                        }
+                    } else {
+                        val prev = prevChangedOk
+                        prevChangedOk = null
+                        prev?.close()
+                        unchangedProbes++
+                        if (unchangedProbes >= REFILL_CONFIRM_MAX_UNCHANGED_PROBES) {
+                            shouldBreak = true
+                        }
+                    }
+                } finally {
+                    if (!currOkOwnedByPrev) {
                         currOk.close()
-                        settled = true
-                        break
                     }
-                    justTransitioned = prev == null
-                    prev?.close()
-                    prevChangedOk = currOk
-                } else {
-                    unchangedProbes++
-                    currOk.close()
-                    justTransitioned = false
-                    if (prevChangedOk == null && unchangedProbes >= REFILL_CONFIRM_MAX_UNCHANGED_PROBES) {
-                        break
-                    }
+                }
+
+                if (shouldBreak) {
+                    break
                 }
 
                 val remainingMs = REFILL_CONFIRM_MAX_WAIT_MS - elapsedMs

@@ -30,10 +30,16 @@ class Caster @Inject constructor(
 
     /**
      * True when the most recent [castServantSkill], [castMasterSkill], [castCommandSpell], or [orderChange]
-     * ended with [Images.BattleScreen] positively confirmed and no subsequent details-dialog interaction.
+     * both saw [Images.BattleScreen] vanish (confirming the action actually triggered) and positively
+     * confirmed its return with no subsequent details-dialog interaction.
      */
     var lastCastConfirmedBattleScreen: Boolean = false
         private set
+
+    private data class AnimationWaitResult(
+        val battleScreenVanished: Boolean,
+        val battleScreenReturned: Boolean,
+    )
 
     // TODO: Shouldn't be here ideally.
     //  Once we add more spam modes, Skill spam and NP spam can have their own variants.
@@ -46,14 +52,19 @@ class Caster @Inject constructor(
     }
 
     /**
-     * @return true if the battle screen is shown within [timeout].
-     * A short animation can end before the screen is seen to vanish, so only the screen's return is checked.
+     * Waits for an action animation to start ([Images.BattleScreen] vanishes) and finish
+     * ([Images.BattleScreen] returns within [timeout]), distinguishing whether the screen was
+     * observed to vanish vs remaining continuously present.
      */
-    private fun waitForAnimationToFinish(timeout: Duration = 5.seconds): Boolean {
+    private fun waitForAnimationToFinish(timeout: Duration = 5.seconds): AnimationWaitResult {
         val img = images[Images.BattleScreen]
         // slow devices need this. do not remove.
-        locations.battle.screenCheckRegion.waitVanish(img, 2.seconds)
-        return locations.battle.screenCheckRegion.exists(img, timeout)
+        val vanished = locations.battle.screenCheckRegion.waitVanish(img, 2.seconds)
+        val returned = locations.battle.screenCheckRegion.exists(img, timeout)
+        return AnimationWaitResult(
+            battleScreenVanished = vanished,
+            battleScreenReturned = returned,
+        )
     }
 
     private fun confirmCommandSpell(): Boolean = locations.battle.master.cancelCommandSpellRegion.exists(
@@ -73,7 +84,12 @@ class Caster @Inject constructor(
             } else {
                 null
             }
-            locations.battle.skillOkClick.click()
+            try {
+                locations.battle.skillOkClick.click()
+            } catch (e: Throwable) {
+                beforeOkModal?.close()
+                throw e
+            }
             return beforeOkModal
         }
         return null
@@ -168,7 +184,8 @@ class Caster @Inject constructor(
             servantTracker.servantTransformed(slot)
             lastCastConfirmedBattleScreen = false
         } else {
-            val isBattleScreenBack = waitForAnimationToFinish()
+            val animResult = waitForAnimationToFinish()
+            val isBattleScreenBack = animResult.battleScreenReturned
             var detailsDialogOpened = false
 
             // A skill can change the NP card type (e.g. Emiya S3, Space Ishtar S2).
@@ -182,7 +199,9 @@ class Caster @Inject constructor(
                     isBattleScreenBack = isBattleScreenBack,
                 )
             }
-            lastCastConfirmedBattleScreen = isBattleScreenBack && !detailsDialogOpened
+            lastCastConfirmedBattleScreen = animResult.battleScreenVanished &&
+                isBattleScreenBack &&
+                !detailsDialogOpened
         }
     }
 
@@ -300,45 +319,46 @@ class Caster @Inject constructor(
             )
             while (iterations < maxIterations) {
                 iterations++
-                val iterStartNs = System.nanoTime()
-                val currModal = runCatching { modalRegion.getPattern("skill-modal-probe") }.getOrNull()
-                if (currModal != null && currModal.width > 0 && currModal.height > 0) {
-                    val stillMatchesBefore =
-                        currModal.findBestMatch(beforeModal, TARGET_DIALOG_CHANGED_SIMILARITY) != null
-                    if (!stillMatchesBefore) {
-                        val previous = prevChangedModal
-                        if (
-                            previous != null &&
-                            currModal.findBestMatch(previous, TARGET_DIALOG_SETTLED_SIMILARITY) != null
-                        ) {
-                            currModal.close()
-                            hook.onTraceEvent(
-                                category = "skill_target_modal",
-                                action = "early_exit",
-                                detail = "target=$target,index=$targetIndex,iterations=$iterations",
-                                elapsedMs = elapsedMs,
-                                isSevere = false,
-                            )
-                            return
+                var currModal: Pattern? = runCatching { modalRegion.getPattern("skill-modal-probe") }.getOrNull()
+                try {
+                    if (currModal != null && currModal.width > 0 && currModal.height > 0) {
+                        val stillMatchesBefore =
+                            currModal.findBestMatch(beforeModal, TARGET_DIALOG_CHANGED_SIMILARITY) != null
+                        if (!stillMatchesBefore) {
+                            val previous = prevChangedModal
+                            if (
+                                previous != null &&
+                                currModal.findBestMatch(previous, TARGET_DIALOG_SETTLED_SIMILARITY) != null
+                            ) {
+                                hook.onTraceEvent(
+                                    category = "skill_target_modal",
+                                    action = "early_exit",
+                                    detail = "target=$target,index=$targetIndex,iterations=$iterations",
+                                    elapsedMs = elapsedMs,
+                                    isSevere = false,
+                                )
+                                return
+                            }
+                            previous?.close()
+                            prevChangedModal = currModal
+                            currModal = null
+                        } else {
+                            prevChangedModal?.close()
+                            prevChangedModal = null
                         }
-                        previous?.close()
-                        prevChangedModal = currModal
                     } else {
-                        currModal.close()
                         prevChangedModal?.close()
                         prevChangedModal = null
                     }
-                } else {
+                } finally {
                     currModal?.close()
                 }
 
-                val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
-                elapsedMs += workMs
                 val remainingMs = maxWaitMs - elapsedMs
                 if (remainingMs <= 0L) {
                     break
                 }
-                val sleepMs = maxOf(TARGET_DIALOG_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
+                val sleepMs = TARGET_DIALOG_POLL_INTERVAL_MS.coerceAtMost(remainingMs)
                 sleepMs.milliseconds.wait()
                 elapsedMs += sleepMs
             }
@@ -398,42 +418,46 @@ class Caster @Inject constructor(
             var iterations = 0
             while (iterations < maxIterations) {
                 iterations++
-                val iterStartNs = System.nanoTime()
-                val currentStrip = runCatching { stripRegion.getPattern("master-skill-probe") }.getOrNull()
-                if (currentStrip != null && currentStrip.width > 0 && currentStrip.height > 0) {
-                    val stillMatchesBackground =
-                        currentStrip.findBestMatch(beforeStrip, MASTER_MENU_CHANGED_SIMILARITY) != null
-                    if (!stillMatchesBackground) {
-                        val previous = prevOpenedStrip
-                        if (previous != null && currentStrip.findBestMatch(previous, MASTER_MENU_SETTLED_SIMILARITY) != null) {
-                            currentStrip.close()
-                            servantTracker.visionHook?.onTraceEvent(
-                                category = "master_skill_menu",
-                                action = "early_exit",
-                                detail = "iterations=$iterations",
-                                elapsedMs = elapsedMs,
-                                isSevere = false,
-                            )
-                            return
+                var currentStrip: Pattern? = runCatching { stripRegion.getPattern("master-skill-probe") }.getOrNull()
+                try {
+                    if (currentStrip != null && currentStrip.width > 0 && currentStrip.height > 0) {
+                        val stillMatchesBackground =
+                            currentStrip.findBestMatch(beforeStrip, MASTER_MENU_CHANGED_SIMILARITY) != null
+                        if (!stillMatchesBackground) {
+                            val previous = prevOpenedStrip
+                            if (
+                                previous != null &&
+                                currentStrip.findBestMatch(previous, MASTER_MENU_SETTLED_SIMILARITY) != null
+                            ) {
+                                servantTracker.visionHook?.onTraceEvent(
+                                    category = "master_skill_menu",
+                                    action = "early_exit",
+                                    detail = "iterations=$iterations",
+                                    elapsedMs = elapsedMs,
+                                    isSevere = false,
+                                )
+                                return
+                            }
+                            previous?.close()
+                            prevOpenedStrip = currentStrip
+                            currentStrip = null
+                        } else {
+                            prevOpenedStrip?.close()
+                            prevOpenedStrip = null
                         }
-                        previous?.close()
-                        prevOpenedStrip = currentStrip
                     } else {
-                        currentStrip.close()
                         prevOpenedStrip?.close()
                         prevOpenedStrip = null
                     }
-                } else {
+                } finally {
                     currentStrip?.close()
                 }
 
-                val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
-                elapsedMs += workMs
                 val remainingMs = MASTER_MENU_MAX_WAIT_MS - elapsedMs
                 if (remainingMs <= 0L) {
                     break
                 }
-                val sleepMs = maxOf(MASTER_MENU_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
+                val sleepMs = MASTER_MENU_POLL_INTERVAL_MS.coerceAtMost(remainingMs)
                 sleepMs.milliseconds.wait()
                 elapsedMs += sleepMs
             }
@@ -480,74 +504,92 @@ class Caster @Inject constructor(
             OrderChangeMember.Starting.B -> FieldSlot.B
             OrderChangeMember.Starting.C -> FieldSlot.C
         }
-        val prevEntityId = servantTracker.resolveFrontlineEntityId(startingSlot)
-        val prevBaseIconId = servantTracker.frontlineVisionLocks[startingSlot]?.baseIconId
-        val prevIsSupport = images[Images.ServantCheckSupport] in
-            locations.battle.servantChangeSupportCheckRegion(startingSlot)
-
-        openMasterSkillMenu()
-
-        // Click on order change skill
-        locations.battle.master.locate(Skill.Master.C).click()
-
-        confirmSkillUse()
-
-        0.3.seconds.wait()
-
-        locations.battle.locate(action.starting).click()
-        locations.battle.locate(action.sub).click()
-
-        0.3.seconds.wait()
-
-        locations.battle.orderChangeOkClick.click()
-
-        // Extra wait to allow order change dialog to close
-        0.3.seconds.wait()
-        // speed up animation
-        locations.battle.extraInfoWindowCloseClick.click()
-
-        val battleImg = images[Images.BattleScreen]
-        val vanished = locations.battle.screenCheckRegion.waitVanish(battleImg, 2.seconds)
-        val returned = locations.battle.screenCheckRegion.exists(battleImg, 15.seconds)
-        val animPlayed = vanished && returned
-
         val hook = servantTracker.visionHook
         val configuredWaitMs = prefs.waitAfterOrderChange.inWholeMilliseconds
-        if (hook == null || configuredWaitMs <= ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS) {
-            // Extra wait for the lag introduced by Order change
-            prefs.waitAfterOrderChange.wait()
-            servantTracker.orderChanged(action.starting, action.sub)
-            return
-        }
+        val willPollEarlyExit = hook != null && configuredWaitMs > ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS
 
-        val maxWaitMs = maxOf(configuredWaitMs, ORDER_CHANGE_SAFETY_CEILING_MS)
+        val prevEntityId = servantTracker.resolveFrontlineEntityId(startingSlot)
+        var prevIsSupport = false
+        var beforePortrait: Pattern? = null
 
-        // Low-burden early-exit polling with 2x safety ceiling (10s):
-        // Confirms swap on (a) entityId change, (b) baseIconId ascension/costume change,
-        // (c) raw Support badge flip (Own <-> Support for identical-ascension duplicate servants), or
-        // (d) animPlayed + ServantExist + score >= 0.65 + 2-frame settled portrait crop (>= 0.94).
-        ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS.milliseconds.wait()
-        var elapsedMs = ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS
-
-        val maxIterations = maxOf(
-            ORDER_CHANGE_EARLY_EXIT_MAX_ITERATIONS,
-            (maxWaitMs / ORDER_CHANGE_EARLY_EXIT_POLL_INTERVAL_MS).toInt() + 2,
-        )
-        var prevPortrait: Pattern? = null
-        var iterations = 0
         try {
-            while (iterations < maxIterations) {
-                iterations++
-                val iterStartNs = System.nanoTime()
-                var battleVisible = false
-                var currIsSupport = prevIsSupport
-                var servantExists = false
-                var currPortrait: Pattern? = null
-                var detected: Map<FieldSlot, FrontlineVisionLock>? = null
+            if (willPollEarlyExit) {
+                // Capture both pre-swap Support badge and portrait in grayscale (OUTSIDE useColor)
+                // so post-swap polling compares identical grayscale modes.
+                useSameSnapIn {
+                    prevIsSupport = images[Images.ServantCheckSupport] in
+                        locations.battle.servantChangeSupportCheckRegion(startingSlot)
+                    beforePortrait = runCatching {
+                        locations.battle.servantChangeCheckRegion(startingSlot)
+                            .getPattern("order-change-before")
+                    }.getOrNull()
+                }
+            }
 
-                try {
-                    val probeOk = runCatching {
-                        useColor {
+            openMasterSkillMenu()
+
+            // Click on order change skill
+            locations.battle.master.locate(Skill.Master.C).click()
+
+            confirmSkillUse()
+
+            0.3.seconds.wait()
+
+            locations.battle.locate(action.starting).click()
+            locations.battle.locate(action.sub).click()
+
+            0.3.seconds.wait()
+
+            locations.battle.orderChangeOkClick.click()
+
+            // Extra wait to allow order change dialog to close
+            0.3.seconds.wait()
+            // speed up animation
+            locations.battle.extraInfoWindowCloseClick.click()
+
+            val battleImg = images[Images.BattleScreen]
+            val vanished = locations.battle.screenCheckRegion.waitVanish(battleImg, 2.seconds)
+            val returned = locations.battle.screenCheckRegion.exists(battleImg, 15.seconds)
+            val animPlayed = vanished && returned
+
+            if (hook == null || configuredWaitMs <= ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS) {
+                // Extra wait for the lag introduced by Order change
+                prefs.waitAfterOrderChange.wait()
+                servantTracker.orderChanged(action.starting, action.sub)
+                lastCastConfirmedBattleScreen = false
+                return
+            }
+
+            val maxWaitMs = maxOf(configuredWaitMs, ORDER_CHANGE_SAFETY_CEILING_MS)
+
+            // Low-burden early-exit polling with 2x safety ceiling (10s):
+            // Confirms swap on:
+            // (a) servantExists && entityId change,
+            // (b) servantExists && 2 consecutive grayscale polls confirming Support badge flip (Own <-> Support), or
+            // (c) prevEntityId != null && animPlayed && servantExists && swappedLock.score >= 0.65 &&
+            //     portrait changed from beforePortrait (< 0.85) && portrait settled across 2 consecutive frames (>= 0.94).
+            ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS.milliseconds.wait()
+            var elapsedMs = ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS
+
+            val maxIterations = maxOf(
+                ORDER_CHANGE_EARLY_EXIT_MAX_ITERATIONS,
+                (maxWaitMs / ORDER_CHANGE_EARLY_EXIT_POLL_INTERVAL_MS).toInt() + 2,
+            )
+            var prevPortrait: Pattern? = null
+            var consecutiveSupportFlipCount = 0
+            var iterations = 0
+            try {
+                while (iterations < maxIterations) {
+                    iterations++
+                    var battleVisible = false
+                    var currIsSupport = prevIsSupport
+                    var servantExists = false
+                    var currPortrait: Pattern? = null
+                    var detected: Map<FieldSlot, FrontlineVisionLock>? = null
+
+                    try {
+                        val probeOk = runCatching {
+                            // Grayscale pass (matching prevIsSupport & beforePortrait captured outside useColor)
                             useSameSnapIn {
                                 battleVisible = images[Images.BattleScreen] in locations.battle.screenCheckRegion
                                 if (battleVisible) {
@@ -559,109 +601,155 @@ class Caster @Inject constructor(
                                         locations.battle.servantChangeCheckRegion(startingSlot)
                                             .getPattern("order-change-portrait")
                                     }.getOrNull()
-                                    detected = locations.scriptArea.getPattern("battle-vision-order-change").use { screenshot ->
-                                        hook.detectFrontline(screenshot)
+                                }
+                            }
+                            if (battleVisible) {
+                                useColor {
+                                    locations.scriptArea.getPattern("battle-vision-order-change").use { screenshot ->
+                                        detected = hook.detectFrontline(screenshot)
                                     }
                                 }
                             }
-                        }
-                        true
-                    }.getOrDefault(false)
+                            true
+                        }.getOrDefault(false)
 
-                    if (probeOk && battleVisible) {
-                        val swappedLock = detected?.get(startingSlot)
-                        val swappedEntityId = swappedLock?.let { servantTracker.resolveLockEntityId(it) }
-                        val entityChanged = prevEntityId != null && swappedEntityId != null && swappedEntityId != prevEntityId
-                        val formChanged = swappedLock != null && prevBaseIconId != null && swappedLock.baseIconId != prevBaseIconId
-                        val supportFlipped = currIsSupport != prevIsSupport
+                        if (probeOk && battleVisible) {
+                            val swappedLock = detected?.get(startingSlot)
+                            val swappedEntityId = swappedLock?.let { servantTracker.resolveLockEntityId(it) }
+                            val entityChanged = servantExists &&
+                                prevEntityId != null &&
+                                swappedEntityId != null &&
+                                swappedEntityId != prevEntityId
 
-                        val portraitSettled = if (currPortrait != null && currPortrait!!.width > 0 && currPortrait!!.height > 0) {
-                            val previous = prevPortrait
-                            val matched = previous != null &&
-                                currPortrait!!.findBestMatch(previous, ORDER_CHANGE_PORTRAIT_SETTLED_SIMILARITY) != null
-                            previous?.close()
-                            prevPortrait = currPortrait
-                            currPortrait = null
-                            matched
+                            if (servantExists && currIsSupport != prevIsSupport) {
+                                consecutiveSupportFlipCount++
+                            } else {
+                                consecutiveSupportFlipCount = 0
+                            }
+                            val consecutiveSupportFlipped = servantExists &&
+                                consecutiveSupportFlipCount >= ORDER_CHANGE_SUPPORT_FLIP_CONSECUTIVE_POLLS
+
+                            var portraitChangedFromBefore = false
+                            var portraitSettledAcross2Frames = false
+                            if (!entityChanged && !consecutiveSupportFlipped) {
+                                val currentPortrait = currPortrait
+                                val preSwapPortrait = beforePortrait
+                                if (
+                                    currentPortrait != null &&
+                                    currentPortrait.width > 0 &&
+                                    currentPortrait.height > 0 &&
+                                    preSwapPortrait != null &&
+                                    preSwapPortrait.width > 0 &&
+                                    preSwapPortrait.height > 0
+                                ) {
+                                    val stillMatchesBefore = currentPortrait.findBestMatch(
+                                        preSwapPortrait,
+                                        ORDER_CHANGE_PORTRAIT_CHANGED_SIMILARITY,
+                                    ) != null
+                                    if (!stillMatchesBefore) {
+                                        portraitChangedFromBefore = true
+                                        val previous = prevPortrait
+                                        portraitSettledAcross2Frames = previous != null &&
+                                            currentPortrait.findBestMatch(
+                                                previous,
+                                                ORDER_CHANGE_PORTRAIT_SETTLED_SIMILARITY,
+                                            ) != null
+                                        previous?.close()
+                                        prevPortrait = currentPortrait
+                                        currPortrait = null
+                                    } else {
+                                        prevPortrait?.close()
+                                        prevPortrait = null
+                                    }
+                                } else {
+                                    prevPortrait?.close()
+                                    prevPortrait = null
+                                }
+                            }
+
+                            val fallbackSettled = prevEntityId != null &&
+                                animPlayed &&
+                                servantExists &&
+                                swappedLock != null &&
+                                swappedLock.score >= ORDER_CHANGE_FALLBACK_MIN_SCORE &&
+                                portraitChangedFromBefore &&
+                                portraitSettledAcross2Frames
+
+                            val confirmReason = when {
+                                entityChanged -> "entity_changed"
+                                consecutiveSupportFlipped -> "support_flipped"
+                                fallbackSettled -> "portrait_settled"
+                                else -> null
+                            }
+
+                            if (confirmReason != null) {
+                                val locks = detected
+                                if (!locks.isNullOrEmpty()) {
+                                    servantTracker.mergeFrontlineVisionLocks(locks)
+                                }
+                                servantTracker.orderChanged(
+                                    action.starting,
+                                    action.sub,
+                                    skipVisionRefresh = locks != null && startingSlot in locks,
+                                )
+                                lastCastConfirmedBattleScreen = !servantTracker.lastOrderChangedOpenedDialog
+                                hook.onTraceEvent(
+                                    category = "order_change",
+                                    action = "early_exit",
+                                    detail = "slot=$startingSlot,reason=$confirmReason,iterations=$iterations",
+                                    elapsedMs = elapsedMs,
+                                    isSevere = false,
+                                )
+                                return
+                            }
                         } else {
+                            consecutiveSupportFlipCount = 0
                             prevPortrait?.close()
                             prevPortrait = null
-                            false
                         }
-
-                        val fallbackSettled = animPlayed &&
-                            servantExists &&
-                            swappedLock != null &&
-                            swappedLock.score >= ORDER_CHANGE_FALLBACK_MIN_SCORE &&
-                            portraitSettled
-
-                        val confirmReason = when {
-                            entityChanged -> "entity_changed"
-                            formChanged -> "form_changed"
-                            supportFlipped -> "support_flipped"
-                            fallbackSettled -> "portrait_settled"
-                            else -> null
-                        }
-
-                        if (confirmReason != null) {
-                            val locks = detected
-                            if (!locks.isNullOrEmpty()) {
-                                servantTracker.mergeFrontlineVisionLocks(locks)
-                            }
-                            servantTracker.orderChanged(
-                                action.starting,
-                                action.sub,
-                                skipVisionRefresh = locks != null && startingSlot in locks,
-                            )
-                            lastCastConfirmedBattleScreen = true
-                            hook.onTraceEvent(
-                                category = "order_change",
-                                action = "early_exit",
-                                detail = "slot=$startingSlot,reason=$confirmReason,iterations=$iterations",
-                                elapsedMs = elapsedMs,
-                                isSevere = false,
-                            )
-                            return
-                        }
-                    } else {
-                        prevPortrait?.close()
-                        prevPortrait = null
+                    } finally {
+                        currPortrait?.close()
                     }
-                } finally {
-                    currPortrait?.close()
+
+                    val remainingMs = maxWaitMs - elapsedMs
+                    if (remainingMs <= 0L) {
+                        break
+                    }
+                    val sleepMs = ORDER_CHANGE_EARLY_EXIT_POLL_INTERVAL_MS.coerceAtMost(remainingMs)
+                    sleepMs.milliseconds.wait()
+                    elapsedMs += sleepMs
                 }
 
-                val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
-                elapsedMs += workMs
-                val remainingMs = maxWaitMs - elapsedMs
-                if (remainingMs <= 0L) {
-                    break
+                val finalRemainingMs = maxWaitMs - elapsedMs
+                if (finalRemainingMs > 0L) {
+                    finalRemainingMs.milliseconds.wait()
+                    elapsedMs += finalRemainingMs
                 }
-                val sleepMs = maxOf(ORDER_CHANGE_EARLY_EXIT_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
-                sleepMs.milliseconds.wait()
-                elapsedMs += sleepMs
+            } finally {
+                prevPortrait?.close()
             }
-        } finally {
-            prevPortrait?.close()
-        }
 
-        val timeoutSnap = runCatching {
-            useColor { locations.scriptArea.getPattern("battle-vision-order-change-timeout") }
-        }.getOrNull()
-        try {
-            hook.onTraceEvent(
-                category = "order_change",
-                action = "timeout",
-                detail = "slot=$startingSlot,maxWaitMs=$maxWaitMs,iterations=$iterations",
-                elapsedMs = elapsedMs,
-                isSevere = true,
-                screenshot = timeoutSnap,
-            )
-        } finally {
-            timeoutSnap?.close()
-        }
+            val timeoutSnap = runCatching {
+                useColor { locations.scriptArea.getPattern("battle-vision-order-change-timeout") }
+            }.getOrNull()
+            try {
+                hook.onTraceEvent(
+                    category = "order_change",
+                    action = "timeout",
+                    detail = "slot=$startingSlot,maxWaitMs=$maxWaitMs,iterations=$iterations",
+                    elapsedMs = elapsedMs,
+                    isSevere = true,
+                    screenshot = timeoutSnap,
+                )
+            } finally {
+                timeoutSnap?.close()
+            }
 
-        servantTracker.orderChanged(action.starting, action.sub)
+            servantTracker.orderChanged(action.starting, action.sub)
+            lastCastConfirmedBattleScreen = false
+        } finally {
+            beforePortrait?.close()
+        }
     }
 
     fun selectEnemyTarget(enemy: EnemyTarget) {
@@ -704,6 +792,8 @@ class Caster @Inject constructor(
         const val ORDER_CHANGE_EARLY_EXIT_MAX_ITERATIONS = 80
         const val ORDER_CHANGE_SAFETY_CEILING_MS = 10_000L
         const val ORDER_CHANGE_FALLBACK_MIN_SCORE = 0.65f
+        const val ORDER_CHANGE_PORTRAIT_CHANGED_SIMILARITY = 0.85
         const val ORDER_CHANGE_PORTRAIT_SETTLED_SIMILARITY = 0.94
+        const val ORDER_CHANGE_SUPPORT_FLIP_CONSECUTIVE_POLLS = 2
     }
 }

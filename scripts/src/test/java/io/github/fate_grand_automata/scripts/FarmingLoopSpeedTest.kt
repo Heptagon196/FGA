@@ -29,6 +29,8 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 
@@ -83,6 +85,8 @@ class FarmingLoopSpeedTest {
         every { base.locations.menuStartQuestClick } returns Location(120, 120)
         every { base.locations.locate(RefillResourceEnum.Gold) } returns listOf(Location(10, 10), Location(20, 20))
         every { base.locations.locate(RefillResourceEnum.Copper) } returns listOf(Location(10, 520), Location(20, 490))
+        every { base.locations.locate(RefillResourceEnum.SQ) } returns listOf(Location(10, 150), Location(20, 173))
+        every { base.locations.menuScreenRegion } returns Region(1060, 620, 180, 90)
         every { base.locations.staminaScreenRegion } returns Region(300, 100, 100, 100)
         every { base.locations.support.screenCheckRegion } returns Region(10, 10, 100, 100)
         every { base.locations.selectedPartyRegion } returns Region(400, 50, 200, 40)
@@ -635,6 +639,242 @@ class FarmingLoopSpeedTest {
             2,
             stats.waitedMs.size,
             "Slot change on attempt 1 must prevent premature settledSubset exit and retry attempt 2",
+        )
+    }
+
+    @Test
+    fun `waitForRefillConfirmModal resets prevChangedOk when an intermediate frame reverts to beforeOk and never leaks on match error`() {
+        // Case 1: changed -> beforeOk -> changed (non-consecutive!) MUST NOT early-exit as settled
+        val stats = ApiStats()
+        var openPatterns = 0
+        val modalFrames = ArrayDeque(listOf("before-modal", "changed-a", "before-modal", "changed-a"))
+        lateinit var api: IFgoAutomataApi
+        api = buildApi(
+            stats = stats,
+            onExists = { region, img ->
+                when {
+                    region == api.locations.staminaScreenRegion && img === api.images[Images.Stamina] -> true
+                    region == api.locations.support.screenCheckRegion && img === api.images[Images.SupportScreen] -> true
+                    else -> false
+                }
+            },
+            onGetPattern = { _, _ ->
+                openPatterns++
+                fakeLabeledPattern(modalFrames.removeFirst()) { openPatterns-- }
+            },
+        )
+        every { api.prefs.selectedServerConfigPref.resources } returns listOf(RefillResourceEnum.Gold)
+        every { api.prefs.selectedServerConfigPref.currentAppleCount } returns 5
+
+        val refill = Refill(api)
+        refill.refill()
+
+        assertEquals(0, openPatterns, "All patterns including reset prevChangedOk must be closed")
+        assertEquals(
+            Refill.REFILL_CONFIRM_MAX_WAIT_MS + Refill.REFILL_POST_OK_MIN_WAIT_MS,
+            stats.waitedMs.sum(),
+            "Non-consecutive changed frames (changed -> beforeOk -> changed) must not early-exit before 2000ms ceiling",
+        )
+        assertEquals(4, stats.getPatternCalls, "Expected 1 beforeOk + 3 probes when non-consecutive frames never settle")
+
+        // Case 2: Exception thrown inside findBestMatch must close currOk, prevChangedOk, and beforeOk with 0 leaks
+        var leakCheckOpenPatterns = 0
+        var probeIndex = 0
+        lateinit var throwingApi: IFgoAutomataApi
+        throwingApi = buildApi(
+            onExists = { region, img ->
+                region == throwingApi.locations.staminaScreenRegion && img === throwingApi.images[Images.Stamina]
+            },
+            onGetPattern = { _, _ ->
+                leakCheckOpenPatterns++
+                val idx = probeIndex++
+                if (idx == 2) {
+                    val throwing = mockk<Pattern>(relaxed = true)
+                    every { throwing.width } returns 150
+                    every { throwing.height } returns 60
+                    every { throwing.findBestMatch(any(), any()) } throws IllegalStateException("match boom")
+                    every { throwing.close() } answers { leakCheckOpenPatterns-- }
+                    throwing
+                } else {
+                    val label = if (idx == 0) "before-modal" else "changed-1"
+                    fakeLabeledPattern(label) { leakCheckOpenPatterns-- }
+                }
+            },
+        )
+        every { throwingApi.prefs.selectedServerConfigPref.resources } returns listOf(RefillResourceEnum.Gold)
+        every { throwingApi.prefs.selectedServerConfigPref.currentAppleCount } returns 5
+
+        val throwingRefill = Refill(throwingApi)
+        assertFailsWith<IllegalStateException> {
+            throwingRefill.refill()
+        }
+        assertEquals(0, leakCheckOpenPatterns, "beforeOk, prevChangedOk, and currOk must all be closed when findBestMatch throws")
+        assertEquals(0, throwingRefill.timesRefilled, "Failed refill must not increment timesRefilled")
+    }
+
+    @Test
+    fun `multi-resource refill stops immediately once first resource opens confirm modal and never clicks SQ`() {
+        // Case 1: Gold opens confirm modal -> MUST stop immediately and NEVER click SQ!
+        val clickedLocations = mutableListOf<Location>()
+        var openPatterns = 0
+        val modalFrames = ArrayDeque(listOf("before-gold", "gold-confirm-modal", "gold-confirm-modal"))
+        lateinit var api: IFgoAutomataApi
+        api = buildApi(
+            onExists = { region, img ->
+                when {
+                    region == api.locations.staminaScreenRegion && img === api.images[Images.Stamina] -> true
+                    region == api.locations.support.screenCheckRegion && img === api.images[Images.SupportScreen] -> true
+                    else -> false
+                }
+            },
+            onClick = { loc, _ -> clickedLocations += loc },
+            onGetPattern = { _, _ ->
+                openPatterns++
+                fakeLabeledPattern(modalFrames.removeFirst()) { openPatterns-- }
+            },
+        )
+        every { api.prefs.selectedServerConfigPref.resources } returns listOf(
+            RefillResourceEnum.Gold,
+            RefillResourceEnum.SQ,
+        )
+        every { api.prefs.selectedServerConfigPref.currentAppleCount } returns 5
+
+        val refill = Refill(api)
+        refill.refill()
+
+        assertEquals(1, refill.timesRefilled)
+        assertEquals(0, openPatterns)
+        val sqLocs = api.locations.locate(RefillResourceEnum.SQ)
+        assertTrue(
+            clickedLocations.none { it in sqLocs },
+            "Multi-resource refill must NEVER click SQ once Gold already opened the confirm modal; clicks=$clickedLocations",
+        )
+        assertEquals(
+            api.locations.locate(RefillResourceEnum.Gold) + api.locations.staminaOkClick,
+            clickedLocations,
+        )
+
+        // Case 2: None of the configured multi-resources open confirm modal -> must NOT click OK or increment timesRefilled
+        val noConfirmClicks = mutableListOf<Location>()
+        var noConfirmOpenPatterns = 0
+        lateinit var noConfirmApi: IFgoAutomataApi
+        noConfirmApi = buildApi(
+            onExists = { region, img ->
+                region == noConfirmApi.locations.staminaScreenRegion && img === noConfirmApi.images[Images.Stamina]
+            },
+            onClick = { loc, _ -> noConfirmClicks += loc },
+            onGetPattern = { _, _ ->
+                noConfirmOpenPatterns++
+                fakeLabeledPattern("static-stamina") { noConfirmOpenPatterns-- }
+            },
+        )
+        every { noConfirmApi.prefs.selectedServerConfigPref.resources } returns listOf(
+            RefillResourceEnum.Gold,
+            RefillResourceEnum.SQ,
+        )
+        every { noConfirmApi.prefs.selectedServerConfigPref.currentAppleCount } returns 5
+
+        val noConfirmRefill = Refill(noConfirmApi)
+        noConfirmRefill.refill()
+
+        assertEquals(0, noConfirmRefill.timesRefilled, "Unconfirmed multi-resource refill must not increment timesRefilled")
+        assertEquals(0, noConfirmOpenPatterns)
+        assertFalse(
+            noConfirmApi.locations.staminaOkClick in noConfirmClicks,
+            "Unconfirmed multi-resource refill must not click staminaOkClick",
+        )
+    }
+
+    @Test
+    fun `awaitingPostQuestScreen recovers late stamina dialog in loop and clears once handled or leaving post-quest`() {
+        var staminaVisible = false
+        var supportVisible = false
+        lateinit var api: IFgoAutomataApi
+        api = buildApi(
+            onExists = { region, img ->
+                when {
+                    region == api.locations.support.screenCheckRegion && img === api.images[Images.SupportScreen] -> supportVisible
+                    else -> false
+                }
+            },
+        )
+        val mockRefill = mockk<Refill>(relaxed = true)
+        every { mockRefill.isStaminaScreenVisible() } answers { staminaVisible }
+        val battle = mockk<Battle>(relaxed = true)
+        every { battle.isIdle() } returns false
+
+        val autoBattle = buildAutoBattle(api, battle = battle, refill = mockRefill)
+
+        // 1. afterSelectingQuest times out before Support/Battle/Stamina appears -> sets awaitingPostQuestScreen = true
+        autoBattle.afterSelectingQuest()
+        assertTrue(
+            autoBattle.awaitingPostQuestScreen,
+            "afterSelectingQuest must set awaitingPostQuestScreen=true when neither Support nor Battle appeared",
+        )
+        verify(exactly = 1) { mockRefill.refill() }
+
+        // 2. Late AP refill dialog pops up in loop -> pollScreensOnce() recovers it and clears awaitingPostQuestScreen
+        staminaVisible = true
+        val handledLateStamina = autoBattle.pollScreensOnce()
+        assertTrue(handledLateStamina, "loop must handle late-popping Stamina dialog while awaitingPostQuestScreen is true")
+        assertFalse(autoBattle.awaitingPostQuestScreen, "awaitingPostQuestScreen must reset to false after recovery")
+        verify(exactly = 2) { mockRefill.refill() }
+
+        // 3. With awaitingPostQuestScreen == false, Stamina icon alone must NOT trigger refill in loop
+        val handledWhenCleared = autoBattle.pollScreensOnce()
+        assertFalse(handledWhenCleared, "Stamina must not trigger refill in loop once awaitingPostQuestScreen is false")
+        verify(exactly = 2) { mockRefill.refill() }
+
+        // 4. When Support appears during afterSelectingQuest, awaitingPostQuestScreen stays false
+        staminaVisible = false
+        supportVisible = true
+        autoBattle.afterSelectingQuest()
+        assertFalse(autoBattle.awaitingPostQuestScreen)
+
+        // 5. When support() runs, it clears awaitingPostQuestScreen even if previously set
+        autoBattle.awaitingPostQuestScreen = true
+        autoBattle.isContinuing = true
+        supportVisible = false
+        autoBattle.support()
+        assertFalse(autoBattle.awaitingPostQuestScreen)
+    }
+
+    @Test
+    fun `first-run support aborts startQuest if still stuck on SupportScreen after timeout`() {
+        val clicks = mutableListOf<Location>()
+        lateinit var api: IFgoAutomataApi
+        api = buildApi(
+            onExists = { region, img ->
+                region == api.locations.support.screenCheckRegion && img === api.images[Images.SupportScreen]
+            },
+            onClick = { loc, _ -> clicks += loc },
+        )
+        val traces = mutableListOf<RecordedTrace>()
+        val servantTracker = mockk<ServantTracker>(relaxed = true)
+        val autoBattle = buildAutoBattle(api, servantTracker = servantTracker)
+        every { servantTracker.visionHook } returns object : BattleVisionHook {
+            override fun onTraceEvent(
+                category: String,
+                action: String,
+                detail: String,
+                elapsedMs: Long?,
+                isSevere: Boolean,
+                screenshot: Pattern?,
+            ) {
+                traces += RecordedTrace(category, action, detail, elapsedMs, isSevere)
+            }
+        }
+
+        autoBattle.isContinuing = false
+        autoBattle.support()
+
+        assertFalse(
+            api.locations.menuStartQuestClick in clicks,
+            "support() must not blindly click Start Quest when still stuck on SupportScreen after timeout",
+        )
+        assertTrue(
+            traces.any { it.action == "first_run_party_aborted" && it.isSevere },
+            "Aborting startQuest when stuck on SupportScreen must emit severe trace",
         )
     }
 }

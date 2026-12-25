@@ -109,7 +109,6 @@ class Battle @Inject constructor(
         var iterations = 0
         while (iterations < maxIterations) {
             iterations++
-            val iterStartNs = System.nanoTime()
             val visuallySettled = runCatching {
                 useColor {
                     useSameSnapIn {
@@ -145,15 +144,19 @@ class Battle @Inject constructor(
                 }
             }
 
-            val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
-            elapsedMs += workMs
             val remainingMs = maxWaitMs - elapsedMs
             if (remainingMs <= 0L) {
                 break
             }
-            val sleepMs = maxOf(CARD_EARLY_EXIT_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
+            val sleepMs = CARD_EARLY_EXIT_POLL_INTERVAL_MS.coerceAtMost(remainingMs)
             sleepMs.milliseconds.wait()
             elapsedMs += sleepMs
+        }
+
+        val finalRemainingMs = maxWaitMs - elapsedMs
+        if (finalRemainingMs > 0L) {
+            finalRemainingMs.milliseconds.wait()
+            elapsedMs += finalRemainingMs
         }
 
         // Never return a stale partial frame on timeout: emit severe trace + clear cached NPs and capture a fresh final parse.

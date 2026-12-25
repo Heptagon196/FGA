@@ -187,6 +187,15 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
 
     var visionHook: BattleVisionHook? = null
 
+    /**
+     * True if the most recent [orderChanged] call opened a Servant details dialog
+     * (via [initFaceCard] or [refreshNpCardType]). Used by [Caster] to avoid stale A4 reuse.
+     */
+    var lastOrderChangedOpenedDialog: Boolean = false
+        private set
+
+    private var detailsDialogOpenCount: Int = 0
+
     private val _frontlineVisionLocks = mutableMapOf<FieldSlot, FrontlineVisionLock>()
     val frontlineVisionLocks: Map<FieldSlot, FrontlineVisionLock> get() = _frontlineVisionLocks.toMap()
     private val visionBaseIconsByTeamSlot = mutableMapOf<TeamSlot, MutableSet<String>>()
@@ -298,7 +307,9 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         visionBaseIconsByTeamSlot.clear()
         visionEntityIdsByTeamSlot.clear()
         cachedAttackUsableNpCards = null
+        lastOrderChangedOpenedDialog = false
         clearObservedPartyPrior()
+        visionHook?.onTraceEvent("run", "next_run", "reset")
     }
 
     init {
@@ -439,8 +450,15 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
     /**
      * Stage 1 zero-dialog frontline identification: runs one color battle-screen capture and
      * updates [_frontlineVisionLocks] via [visionHook]. No-op when [visionHook] is null.
+     *
+     * When [preserveExistingOnPartial] is true (e.g. during [orderChanged] fallback), a partial
+     * detection merges into [_frontlineVisionLocks] (removing only [invalidatedSlot] if missing)
+     * instead of wiping temporarily occluded B/C locks.
      */
-    private fun refreshVisionFrontline() {
+    private fun refreshVisionFrontline(
+        preserveExistingOnPartial: Boolean = false,
+        invalidatedSlot: FieldSlot? = null,
+    ) {
         val hook = visionHook ?: return
         val detected = try {
             useColor {
@@ -453,9 +471,20 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         } catch (_: Exception) {
             null
         }
-        _frontlineVisionLocks.clear()
-        if (!detected.isNullOrEmpty()) {
-            _frontlineVisionLocks.putAll(detected)
+        if (preserveExistingOnPartial) {
+            if (detected.isNullOrEmpty()) {
+                _frontlineVisionLocks.clear()
+            } else if (detected.keys.containsAll(_deployed.keys)) {
+                updateFrontlineVisionLocks(detected)
+            } else {
+                invalidatedSlot?.let { _frontlineVisionLocks.remove(it) }
+                mergeFrontlineVisionLocks(detected)
+            }
+        } else {
+            _frontlineVisionLocks.clear()
+            if (!detected.isNullOrEmpty()) {
+                _frontlineVisionLocks.putAll(detected)
+            }
         }
     }
 
@@ -505,6 +534,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
      * Waits for the INFO tab to render before [read] captures the screen.
      */
     private fun <T> readDetailsDialog(slot: FieldSlot, read: () -> T): T {
+        detailsDialogOpenCount++
         locations.battle.servantOpenDetailsClick(slot).click()
         locations.battle.servantDetailsInfoClick.click()
 
@@ -655,10 +685,19 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
     }
 
     private fun check(slot: FieldSlot) {
-        // If a servant is not present, that means none are left in the backline
-        if (!locations.battle.servantPresentRegion(slot)
-                .exists(images[Images.ServantExist], similarity = 0.70)
-        ) {
+        // If a servant is not present, that means none are left in the backline.
+        // S2 safety: if this slot was reliably vision-locked (score >= 0.65f), perform one direct
+        // re-check of ServantExist before destructively removing the slot / clearing servantQueue.
+        var present = locations.battle.servantPresentRegion(slot)
+            .exists(images[Images.ServantExist], similarity = 0.70)
+        if (!present) {
+            val lock = _frontlineVisionLocks[slot]
+            if (lock != null && lock.score >= SERVANT_EXIST_RECHECK_MIN_LOCK_SCORE) {
+                present = locations.battle.servantPresentRegion(slot)
+                    .exists(images[Images.ServantExist], similarity = 0.70)
+            }
+        }
+        if (!present) {
             _deployed.remove(slot)
             _frontlineVisionLocks.remove(slot)
             servantQueue.clear()
@@ -872,6 +911,24 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
                 }
             }
 
+            // S2 safety: if ServantExist missed on the shared color snapshot for a slot that was
+            // reliably vision-locked on that exact frame (score >= 0.65f), perform a single direct
+            // re-check before destructively removing the slot / clearing servantQueue.
+            FieldSlot.list.forEach { slot ->
+                val lock = _frontlineVisionLocks[slot]
+                if (presentBySlot[slot] != true && lock != null && lock.score >= SERVANT_EXIST_RECHECK_MIN_LOCK_SCORE) {
+                    val recheckedPresent = locations.battle.servantPresentRegion(slot)
+                        .exists(images[Images.ServantExist], similarity = 0.70)
+                    if (recheckedPresent) {
+                        presentBySlot[slot] = true
+                        val teamSlot = deployed[slot]
+                        if (teamSlot != null && teamSlot !is TeamSlot.Unknown) {
+                            supportBySlot[slot] = isSupport(slot)
+                        }
+                    }
+                }
+            }
+
             // Determine whether any slot needs a grayscale checkImage comparison or initial grayscale capture
             // (checkImages/skills MUST stay grayscale for SkillSpam & servantTransformed).
             val needsGrayscaleSnap = FieldSlot.list.any { slot ->
@@ -942,6 +999,8 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         sub: OrderChangeMember.Sub,
         skipVisionRefresh: Boolean = false,
     ) {
+        lastOrderChangedOpenedDialog = false
+        val dialogCountBefore = detailsDialogOpenCount
         val startingSlot = when (starting) {
             OrderChangeMember.Starting.A -> FieldSlot.A
             OrderChangeMember.Starting.B -> FieldSlot.B
@@ -949,23 +1008,30 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         }
         val subIndex = sub.autoSkillCode - OrderChangeMember.Sub.A.autoSkillCode
 
-        if (subIndex in servantQueue.indices) {
-            deployed[startingSlot]?.let { swapOut ->
-                _deployed[startingSlot] = servantQueue[subIndex]
-                servantQueue[subIndex] = swapOut
+        try {
+            if (subIndex in servantQueue.indices) {
+                deployed[startingSlot]?.let { swapOut ->
+                    _deployed[startingSlot] = servantQueue[subIndex]
+                    servantQueue[subIndex] = swapOut
 
-                cachedAttackUsableNpCards = null
-                if (!skipVisionRefresh) {
-                    refreshVisionFrontline()
-                }
-                check(startingSlot)
+                    cachedAttackUsableNpCards = null
+                    if (!skipVisionRefresh) {
+                        refreshVisionFrontline(
+                            preserveExistingOnPartial = true,
+                            invalidatedSlot = startingSlot,
+                        )
+                    }
+                    check(startingSlot)
 
-                // beginTurn() only runs NP type re-checks for the Servants on the field at that time,
-                // so a Servant brought in here with a changed type or a due re-check is read now
-                if (needsNpCardTypeRead(startingSlot)) {
-                    refreshNpCardType(startingSlot)
+                    // beginTurn() only runs NP type re-checks for the Servants on the field at that time,
+                    // so a Servant brought in here with a changed type or a due re-check is read now
+                    if (needsNpCardTypeRead(startingSlot)) {
+                        refreshNpCardType(startingSlot)
+                    }
                 }
             }
+        } finally {
+            lastOrderChangedOpenedDialog = detailsDialogOpenCount > dialogCountBefore
         }
     }
 
@@ -1148,4 +1214,8 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         .entries
         .firstOrNull { (_, teamSlot) -> teamSlot == this }
         ?.key
+
+    companion object {
+        const val SERVANT_EXIST_RECHECK_MIN_LOCK_SCORE = 0.65f
+    }
 }
