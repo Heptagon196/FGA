@@ -8,6 +8,7 @@ import io.github.fate_grand_automata.scripts.models.AutoSkillAction
 import io.github.fate_grand_automata.scripts.models.CommandCard
 import io.github.fate_grand_automata.scripts.models.EnemyTarget
 import io.github.fate_grand_automata.scripts.models.FieldSlot
+import io.github.fate_grand_automata.scripts.models.OrderChangeMember
 import io.github.fate_grand_automata.scripts.models.ServantTarget
 import io.github.fate_grand_automata.scripts.models.Skill
 import io.github.fate_grand_automata.scripts.models.battle.BattleState
@@ -15,6 +16,7 @@ import io.github.lib_automata.Location
 import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 @ScriptScope
@@ -206,6 +208,13 @@ class Caster @Inject constructor(
     }
 
     fun orderChange(action: AutoSkillAction.OrderChange) {
+        val startingSlot = when (action.starting) {
+            OrderChangeMember.Starting.A -> FieldSlot.A
+            OrderChangeMember.Starting.B -> FieldSlot.B
+            OrderChangeMember.Starting.C -> FieldSlot.C
+        }
+        val prevEntityId = servantTracker.resolveFrontlineEntityId(startingSlot)
+
         openMasterSkillMenu()
 
         // Click on order change skill
@@ -229,8 +238,67 @@ class Caster @Inject constructor(
 
         waitForAnimationToFinish(15.seconds)
 
-        // Extra wait for the lag introduced by Order change
-        prefs.waitAfterOrderChange.wait()
+        val hook = servantTracker.visionHook
+        val maxWaitMs = prefs.waitAfterOrderChange.inWholeMilliseconds
+        if (hook == null || maxWaitMs <= ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS) {
+            // Extra wait for the lag introduced by Order change
+            prefs.waitAfterOrderChange.wait()
+            servantTracker.orderChanged(action.starting, action.sub)
+            return
+        }
+
+        // Low-burden early-exit polling: skip unavoidable swap settle (400ms), gate Stage-1
+        // frontline detection behind the <1ms BattleScreen check, and exit as soon as the
+        // swapped slot's vision entityId updates (reusing the detected locks).
+        val minWaitStartNs = System.nanoTime()
+        ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS.milliseconds.wait()
+        var elapsedMs = maxOf(
+            ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS,
+            (System.nanoTime() - minWaitStartNs) / 1_000_000L,
+        )
+
+        var iterations = 0
+        while (iterations < ORDER_CHANGE_EARLY_EXIT_MAX_ITERATIONS) {
+            iterations++
+            val iterStartNs = System.nanoTime()
+            val battleVisible = images[Images.BattleScreen] in locations.battle.screenCheckRegion
+            if (battleVisible) {
+                val detected = runCatching {
+                    useColor {
+                        useSameSnapIn {
+                            locations.scriptArea.getPattern("battle-vision-order-change").use { screenshot ->
+                                hook.detectFrontline(screenshot)
+                            }
+                        }
+                    }
+                }.getOrNull()
+                val swappedLock = detected?.get(startingSlot)
+                if (swappedLock != null) {
+                    val swappedEntityId = servantTracker.resolveLockEntityId(swappedLock)
+                    val swappedConfirmed = if (prevEntityId != null) {
+                        swappedEntityId != null && swappedEntityId != prevEntityId
+                    } else {
+                        swappedLock.score >= ORDER_CHANGE_UNKEYED_MIN_SCORE
+                    }
+                    if (swappedConfirmed) {
+                        servantTracker.updateFrontlineVisionLocks(detected)
+                        servantTracker.orderChanged(action.starting, action.sub, skipVisionRefresh = true)
+                        return
+                    }
+                }
+            }
+
+            val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
+            elapsedMs += workMs
+            val remainingMs = maxWaitMs - elapsedMs
+            if (remainingMs <= 0L) {
+                break
+            }
+            val sleepMs = maxOf(ORDER_CHANGE_EARLY_EXIT_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
+            val sleepStartNs = System.nanoTime()
+            sleepMs.milliseconds.wait()
+            elapsedMs += maxOf(sleepMs, (System.nanoTime() - sleepStartNs) / 1_000_000L)
+        }
 
         servantTracker.orderChanged(action.starting, action.sub)
     }
@@ -253,5 +321,12 @@ class Caster @Inject constructor(
 
     fun use(card: CommandCard.Face) {
         locations.attack.clickLocation(card).click()
+    }
+
+    companion object {
+        const val ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS = 400L
+        const val ORDER_CHANGE_EARLY_EXIT_POLL_INTERVAL_MS = 150L
+        const val ORDER_CHANGE_EARLY_EXIT_MAX_ITERATIONS = 40
+        const val ORDER_CHANGE_UNKEYED_MIN_SCORE = 0.55f
     }
 }

@@ -3,13 +3,16 @@ package io.github.fate_grand_automata.scripts.modules
 import io.github.fate_grand_automata.scripts.IFgoAutomataApi
 import io.github.fate_grand_automata.scripts.Images
 import io.github.fate_grand_automata.scripts.entrypoints.AutoBattle
+import io.github.fate_grand_automata.scripts.enums.CardTypeEnum
 import io.github.fate_grand_automata.scripts.models.NPUsage
 import io.github.fate_grand_automata.scripts.models.ParsedCard
 import io.github.fate_grand_automata.scripts.models.Skill
+import io.github.fate_grand_automata.scripts.models.TeamSlot
 import io.github.fate_grand_automata.scripts.models.battle.BattleState
 import io.github.fate_grand_automata.scripts.prefs.IBattleConfig
 import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -76,14 +79,69 @@ class Battle @Inject constructor(
     fun isIdle() = images[Images.BattleScreen] in locations.battle.screenCheckRegion
 
     fun clickAttack(): List<ParsedCard> {
+        servantTracker.clearAttackCardCache()
         locations.battle.attackClick.click()
 
         // Wait for Attack button to disappear
         locations.battle.screenCheckRegion.waitVanish(images[Images.BattleScreen], 5.seconds)
 
-        prefs.waitBeforeCards.wait()
+        val hook = servantTracker.visionHook
+        val maxWaitMs = prefs.waitBeforeCards.inWholeMilliseconds
+        if (hook == null || maxWaitMs <= CARD_EARLY_EXIT_MIN_WAIT_MS) {
+            prefs.waitBeforeCards.wait()
+            return card.readCommandCards()
+        }
 
-        return card.readCommandCards()
+        // Low-burden early-exit polling: skip unavoidable flip-in animation (400ms), then gate
+        // full card parsing behind a <1ms pixel check with adaptive serial intervals capped at waitBeforeCards.
+        val minWaitStartNs = System.nanoTime()
+        CARD_EARLY_EXIT_MIN_WAIT_MS.milliseconds.wait()
+        var elapsedMs = maxOf(
+            CARD_EARLY_EXIT_MIN_WAIT_MS,
+            (System.nanoTime() - minWaitStartNs) / 1_000_000L,
+        )
+
+        val requireResolvedServants = !prefs.skipServantFaceCardCheck &&
+            servantTracker.frontlineVisionLocks.isNotEmpty()
+        var lastParsed: List<ParsedCard>? = null
+        var iterations = 0
+        while (iterations < CARD_EARLY_EXIT_MAX_ITERATIONS) {
+            iterations++
+            val iterStartNs = System.nanoTime()
+            val visuallySettled = runCatching {
+                useColor {
+                    useSameSnapIn {
+                        locations.scriptArea.getPattern("battle-vision-cards-settled").use { screenshot ->
+                            hook.areBigCardsVisuallySettled(screenshot)
+                        }
+                    }
+                }
+            }.getOrDefault(true)
+
+            if (visuallySettled) {
+                servantTracker.clearAttackCardCache()
+                val parsed = card.readCommandCards()
+                lastParsed = parsed
+                val allTypesKnown = parsed.size == 5 && parsed.all { it.type != CardTypeEnum.Unknown }
+                val allServantsKnown = !requireResolvedServants || parsed.all { it.servant != TeamSlot.Unknown }
+                if (allTypesKnown && allServantsKnown) {
+                    return parsed
+                }
+            }
+
+            val workMs = ((System.nanoTime() - iterStartNs) / 1_000_000L).coerceAtLeast(0L)
+            elapsedMs += workMs
+            val remainingMs = maxWaitMs - elapsedMs
+            if (remainingMs <= 0L) {
+                break
+            }
+            val sleepMs = maxOf(CARD_EARLY_EXIT_POLL_INTERVAL_MS, workMs).coerceAtMost(remainingMs)
+            val sleepStartNs = System.nanoTime()
+            sleepMs.milliseconds.wait()
+            elapsedMs += maxOf(sleepMs, (System.nanoTime() - sleepStartNs) / 1_000_000L)
+        }
+
+        return lastParsed ?: card.readCommandCards()
     }
 
     fun performBattle() {
@@ -155,5 +213,11 @@ class Battle @Inject constructor(
         if (battleConfig.autoChooseTarget) {
             autoChooseTarget.choose()
         }
+    }
+
+    companion object {
+        const val CARD_EARLY_EXIT_MIN_WAIT_MS = 400L
+        const val CARD_EARLY_EXIT_POLL_INTERVAL_MS = 120L
+        const val CARD_EARLY_EXIT_MAX_ITERATIONS = 30
     }
 }

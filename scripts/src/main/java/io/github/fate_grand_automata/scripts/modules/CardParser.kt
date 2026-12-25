@@ -93,7 +93,8 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
             }
 
             val supportFieldSlot = servantTracker.supportFieldSlot
-            val supportBadgeFaces: Set<CommandCard.Face> = if (supportFieldSlot != null) {
+            val skipUpfrontSupportTemplate = activeVisionHook.handlesSupportBadgeInternally
+            val supportBadgeFaces: Set<CommandCard.Face> = if (supportFieldSlot != null && !skipUpfrontSupportTemplate) {
                 CommandCard.Face.list.filterTo(linkedSetOf()) { face ->
                     images[Images.Support] in locations.attack.supportCheckRegion(face)
                 }
@@ -102,26 +103,29 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
             }
 
             // Per-card Support-badge disambiguation (docs/avatar-vision-integration.md §9.1):
-            // 1. Any card carrying a detected `+助战`/`SUPPORT` badge is directly locked to `supportFieldSlot`.
-            // 2. For all other cards, ALWAYS keep `supportFieldSlot` in `frontlineLocks` (never prune Support
-            //    from other cards just because another card had a visible badge — a second Support card in the
-            //    same hand might have its badge covered by stun/chains/seals!).
+            // 1. When the vision hook handles support badges internally (v3.0 spatial aux head), skip all
+            //    5 upfront template searches and fall back to template matching ONLY on any card that
+            //    remains `AmbiguousDuplicate`.
+            // 2. Otherwise, any card carrying a detected `+助战`/`SUPPORT` badge is directly locked to `supportFieldSlot`,
+            //    while keeping `supportFieldSlot` in `frontlineLocks` for all other cards.
             // 3. Distinguish explicit `AmbiguousDuplicate` (must stay `TeamSlot.Unknown`, never force-split by
             //    legacy template fallback) from `Unresolved` / vision-unavailable.
             val expectedActiveSlots = servantTracker.deployed.size.takeIf { it > 0 }
+            val includeUsableNps = servantTracker.shouldDetectUsableNpsWithVision
             val visionOutcomes: Map<CommandCard.Face, VisionCardOwnerOutcome>? =
                 if (supportBadgeFaces.size == CommandCard.Face.list.size && supportFieldSlot != null) {
                     CommandCard.Face.list.associateWith { VisionCardOwnerOutcome.Resolved(supportFieldSlot) }
                 } else {
-                    val detected = try {
+                    val attackResult = try {
                         useColor {
                             useSameSnapIn {
                                 locations.scriptArea.getPattern("battle-vision-command-cards").use { screenshot ->
-                                    activeVisionHook.detectCommandCardOutcomes(
+                                    activeVisionHook.detectCommandCardsAndUsableNps(
                                         screenshot = screenshot,
                                         frontline = frontlineLocks,
                                         expectedActiveSlots = expectedActiveSlots,
                                         supportFieldSlot = supportFieldSlot,
+                                        includeUsableNps = includeUsableNps,
                                     )
                                 }
                             }
@@ -129,6 +133,10 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
                     } catch (_: Exception) {
                         null
                     }
+                    if (attackResult?.usableNpCards != null) {
+                        servantTracker.cacheAttackUsableNpCards(attackResult.usableNpCards)
+                    }
+                    val detected = attackResult?.cardOutcomes
                     if (detected == null && supportBadgeFaces.isEmpty()) {
                         null
                     } else {
@@ -136,7 +144,18 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
                             if (face in supportBadgeFaces && supportFieldSlot != null) {
                                 VisionCardOwnerOutcome.Resolved(supportFieldSlot)
                             } else {
-                                detected?.get(face) ?: VisionCardOwnerOutcome.Unresolved
+                                val rawOutcome = detected?.get(face) ?: VisionCardOwnerOutcome.Unresolved
+                                if (
+                                    skipUpfrontSupportTemplate &&
+                                    supportFieldSlot != null &&
+                                    rawOutcome is VisionCardOwnerOutcome.AmbiguousDuplicate &&
+                                    supportFieldSlot in rawOutcome.candidateSlots &&
+                                    images[Images.Support] in locations.attack.supportCheckRegion(face)
+                                ) {
+                                    VisionCardOwnerOutcome.Resolved(supportFieldSlot)
+                                } else {
+                                    rawOutcome
+                                }
                             }
                         }
                     }

@@ -28,6 +28,7 @@ import io.github.lib_automata.ScriptAbortException
 import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -461,16 +462,60 @@ class AutoBattle @Inject constructor(
     /**
      * Starts the quest after the support has already been selected. The following features are done optionally:
      * 1. The configured party is selected if it is set in the selected AutoSkill config
-     * 2. The story is skipped if [IPreferences.storySkip] is activated
+     * 2. Stage-0 vision reads the 6 party portraits (with bounded lazy-load retries) as a fallback-only prior
+     * 3. The story is skipped if [IPreferences.storySkip] is activated
      */
     private fun startQuest() {
         partySelection.selectParty()
+
+        observePartyConfirmPrior()
 
         locations.menuStartQuestClick.click()
 
         2.seconds.wait()
 
         storySkipPossible = true
+    }
+
+    /**
+     * Scans the 6 servant portraits on Party Confirmation before entering battle and forwards the
+     * observed entity IDs to [ServantTracker.observePartyConfirmPrior] as a fallback-only Stage-1 prior.
+     *
+     * Tolerates lazy-loading party portraits via up to 2 bounded 250ms retries (max 500ms total):
+     * - Fully loaded 6-servant parties complete on attempt 0 with 0ms wait.
+     * - Still-loading or partially populated screens retry once at +250ms, and only take a second
+     *   +250ms retry if portraits are still unresolved or newly appeared on retry #1.
+     */
+    fun observePartyConfirmPrior() {
+        val hook = servantTracker.visionHook ?: return
+        val accumulated = linkedSetOf<String>()
+        var prevResolvedSlots = -1
+        for (attempt in 0..PARTY_CONFIRM_MAX_RETRIES) {
+            val obs = runCatching {
+                useColor {
+                    useSameSnapIn {
+                        locations.scriptArea.getPattern("party-confirm-vision").use { screenshot ->
+                            hook.detectPartyConfirmServants(screenshot)
+                        }
+                    }
+                }
+            }.getOrNull() ?: return
+
+            accumulated.addAll(obs.resolvedEntityIds)
+            val allLoaded = obs.resolvedSlots >= 6
+            val settledSubset = attempt >= 1 &&
+                obs.resolvedSlots >= obs.nonBlankSlots &&
+                obs.resolvedSlots >= 3 &&
+                obs.resolvedSlots <= prevResolvedSlots
+            if (allLoaded || settledSubset || attempt == PARTY_CONFIRM_MAX_RETRIES) {
+                break
+            }
+            prevResolvedSlots = obs.resolvedSlots
+            PARTY_CONFIRM_RETRY_DELAY_MS.milliseconds.wait()
+        }
+        if (accumulated.size >= 2) {
+            servantTracker.observePartyConfirmPrior(accumulated)
+        }
     }
 
     /**
@@ -515,5 +560,10 @@ class AutoBattle @Inject constructor(
         }
 
         refill.refill()
+    }
+
+    companion object {
+        const val PARTY_CONFIRM_MAX_RETRIES = 2
+        const val PARTY_CONFIRM_RETRY_DELAY_MS = 250L
     }
 }

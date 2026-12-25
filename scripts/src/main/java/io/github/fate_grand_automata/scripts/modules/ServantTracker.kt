@@ -61,12 +61,38 @@ sealed interface VisionCardOwnerOutcome {
     data object Unresolved : VisionCardOwnerOutcome
 }
 
+/** Combined Stage 2A Attack-screen vision result (5 face cards + optional usable NPs from one batch). */
+data class AttackVisionResult(
+    val cardOutcomes: Map<CommandCard.Face, VisionCardOwnerOutcome>,
+    val usableNpCards: Set<CommandCard.NP>? = null,
+)
+
+/** Stage-0 Party Confirmation screen observation for runtime party-prior extraction. */
+data class PartyConfirmVisionObservation(
+    val resolvedEntityIds: Set<String>,
+    val resolvedSlots: Int,
+    val nonBlankSlots: Int,
+)
+
 /**
  * Optional external vision hook for zero-dialog frontline identification (Stage 1) and
  * frontline 3-way command-card / NP ownership recognition (Stage 2A).
  * Defaults to `null` so vanilla FGA behavior is 100% unchanged when not attached.
  */
 interface BattleVisionHook {
+    /**
+     * When true, the vision hook resolves `+助战` / SUPPORT badges internally (e.g. spatial aux head)
+     * so [CardParser] can skip redundant 5x template-matching passes on settled hands, falling back
+     * to template matching only on explicit [VisionCardOwnerOutcome.AmbiguousDuplicate] cards.
+     */
+    val handlesSupportBadgeInternally: Boolean get() = false
+
+    /**
+     * Lightweight (<1ms pixel) check verifying that big command cards have finished flipping in
+     * before invoking full card parsing / ONNX inference during early-exit polling.
+     */
+    fun areBigCardsVisuallySettled(screenshot: Pattern): Boolean = true
+
     /**
      * Stage 1: identifies frontline servants from the battle-screen bottom status portraits
      * (batch-3, zero details-dialog clicks). Returning null or empty falls back to legacy FGA tracking.
@@ -101,6 +127,27 @@ interface BattleVisionHook {
     }
 
     /**
+     * Combined Stage 2A Attack-screen hook that matches the 5 big command cards and (optionally)
+     * the 3 NP slots in a single forward pass to eliminate redundant ONNX invocations.
+     * Defaults to wrapping [detectCommandCardOutcomes] with `usableNpCards = null`.
+     */
+    fun detectCommandCardsAndUsableNps(
+        screenshot: Pattern,
+        frontline: Map<FieldSlot, FrontlineVisionLock>,
+        expectedActiveSlots: Int? = null,
+        supportFieldSlot: FieldSlot? = null,
+        includeUsableNps: Boolean = true,
+    ): AttackVisionResult? {
+        val outcomes = detectCommandCardOutcomes(
+            screenshot = screenshot,
+            frontline = frontline,
+            expectedActiveSlots = expectedActiveSlots,
+            supportFieldSlot = supportFieldSlot,
+        ) ?: return null
+        return AttackVisionResult(cardOutcomes = outcomes, usableNpCards = null)
+    }
+
+    /**
      * Optional Stage 2A NP-card presence detector used when zero-dialog mode skipped capturing
      * details-dialog face-card templates. Returning null falls back to legacy face-card template matching.
      */
@@ -108,6 +155,15 @@ interface BattleVisionHook {
         screenshot: Pattern,
         frontline: Map<FieldSlot, FrontlineVisionLock>,
     ): Set<CommandCard.NP>? = null
+
+    /**
+     * Stage-0 Party Confirmation screen 6-slot portrait scan used to populate an automatic
+     * fallback-only party prior before entering battle.
+     */
+    fun detectPartyConfirmServants(screenshot: Pattern): PartyConfirmVisionObservation? = null
+
+    /** Updates the runtime fallback-only party entity prior observed on Party Confirmation. */
+    fun updateObservedPartyEntityIds(entityIds: Set<String>) {}
 }
 
 @ScriptScope
@@ -121,13 +177,48 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
     val frontlineVisionLocks: Map<FieldSlot, FrontlineVisionLock> get() = _frontlineVisionLocks.toMap()
     private val visionBaseIconsByTeamSlot = mutableMapOf<TeamSlot, MutableSet<String>>()
     private val visionEntityIdsByTeamSlot = mutableMapOf<TeamSlot, MutableSet<String>>()
+    private var cachedAttackUsableNpCards: Set<CommandCard.NP>? = null
 
-    private fun resolveLockEntityId(lock: FrontlineVisionLock): String? =
+    internal fun resolveLockEntityId(lock: FrontlineVisionLock): String? =
         lock.entityId?.trim()?.takeIf { it.isNotEmpty() }
             ?: lock.baseIconId.trim().takeIf { it.isNotEmpty() }
                 ?.substringBefore("_asc")
                 ?.substringBefore("_cos")
                 ?.takeIf { it.isNotEmpty() }
+
+    /** Returns the currently locked vision `entityId` for [slot], or `null` when unlocked. */
+    fun resolveFrontlineEntityId(slot: FieldSlot): String? =
+        _frontlineVisionLocks[slot]?.let(::resolveLockEntityId)
+
+    /** Replaces [_frontlineVisionLocks] with an already-captured Stage-1 vision result (e.g. from Order-Change polling). */
+    fun updateFrontlineVisionLocks(detected: Map<FieldSlot, FrontlineVisionLock>) {
+        _frontlineVisionLocks.clear()
+        _frontlineVisionLocks.putAll(detected)
+    }
+
+    /** True when Stage-2A vision should also detect usable NPs in the same Attack-screen forward pass. */
+    val shouldDetectUsableNpsWithVision: Boolean
+        get() = !prefs.skipServantFaceCardCheck &&
+            visionHook != null &&
+            _frontlineVisionLocks.isNotEmpty() &&
+            faceCardImages.none { it.key in deployed.values }
+
+    /** Caches usable NP cards detected during [CardParser.parse] so [npCardsDetectedUsingServantFaces] avoids a second pass. */
+    fun cacheAttackUsableNpCards(usableNps: Set<CommandCard.NP>?) {
+        cachedAttackUsableNpCards = usableNps
+    }
+
+    /** Clears cached Attack-screen usable NP cards before entering a new Attack screen or turn. */
+    fun clearAttackCardCache() {
+        cachedAttackUsableNpCards = null
+    }
+
+    /** Forwards Party Confirmation observed entity IDs to [visionHook] as a fallback-only Stage-1 prior. */
+    fun observePartyConfirmPrior(entityIds: Set<String>) {
+        if (entityIds.isNotEmpty()) {
+            visionHook?.updateObservedPartyEntityIds(entityIds)
+        }
+    }
 
     private val servantQueue = mutableListOf<TeamSlot>()
     private val _deployed = mutableMapOf<FieldSlot, TeamSlot>()
@@ -178,6 +269,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         npCardTypesToReadAgain.clear()
         _frontlineVisionLocks.clear()
         visionBaseIconsByTeamSlot.clear()
+        cachedAttackUsableNpCards = null
     }
 
     init {
@@ -632,6 +724,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
             changedNpCardTypes.remove(slot)
         }
 
+        cachedAttackUsableNpCards = null
         refreshVisionFrontline()
         FieldSlot.list.forEach {
             check(it)
@@ -643,7 +736,11 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
             .forEach { refreshNpCardType(it) }
     }
 
-    fun orderChanged(starting: OrderChangeMember.Starting, sub: OrderChangeMember.Sub) {
+    fun orderChanged(
+        starting: OrderChangeMember.Starting,
+        sub: OrderChangeMember.Sub,
+        skipVisionRefresh: Boolean = false,
+    ) {
         val startingSlot = when (starting) {
             OrderChangeMember.Starting.A -> FieldSlot.A
             OrderChangeMember.Starting.B -> FieldSlot.B
@@ -656,7 +753,10 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
                 _deployed[startingSlot] = servantQueue[subIndex]
                 servantQueue[subIndex] = swapOut
 
-                refreshVisionFrontline()
+                cachedAttackUsableNpCards = null
+                if (!skipVisionRefresh) {
+                    refreshVisionFrontline()
+                }
                 check(startingSlot)
 
                 // beginTurn() only runs NP type re-checks for the Servants on the field at that time,
@@ -727,6 +827,8 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         if (prefs.skipServantFaceCardCheck) {
             return emptySet()
         }
+
+        cachedAttackUsableNpCards?.let { return it }
 
         val deployedServants = faceCardImages
             .filterKeys { it in deployed.values }
