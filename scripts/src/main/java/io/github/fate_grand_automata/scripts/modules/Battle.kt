@@ -92,10 +92,16 @@ class Battle @Inject constructor(
             return card.readCommandCards()
         }
         val maxWaitMs = maxOf(configuredWaitMs, CARD_EARLY_EXIT_SAFETY_CEILING_MS)
+        val waitMultiplier = runCatching { prefs.platformPrefs.waitMultiplier }
+            .getOrDefault(1.0)
+            .takeIf { it.isFinite() && it > 0.0 }
+            ?: 1.0
+        val wallBudgetMs = (maxWaitMs * waitMultiplier).toLong().coerceAtLeast(maxWaitMs)
+        val wallStartNs = System.nanoTime()
 
         // Low-burden early-exit polling: skip unavoidable flip-in animation (400ms), then gate
         // full card parsing behind positive CardSelectionBack (when available) + <1ms visual settle
-        // check, respecting waitMultiplier cleanly via logical budget against the 2x safety ceiling.
+        // check, bounded by BOTH logical elapsed time and real wall-clock budget (scaled by waitMultiplier).
         CARD_EARLY_EXIT_MIN_WAIT_MS.milliseconds.wait()
         var elapsedMs = CARD_EARLY_EXIT_MIN_WAIT_MS
 
@@ -130,13 +136,18 @@ class Battle @Inject constructor(
                 val parsed = card.readCommandCards()
                 val allTypesKnown = parsed.size == 5 &&
                     parsed.all { it.isStunned || it.type != CardTypeEnum.Unknown }
+                val hasAmbiguousDuplicate = parsed.any { it.isAmbiguousDuplicate }
                 val allServantsKnown = !requireResolvedServants ||
-                    parsed.all { it.isStunned || it.servant != TeamSlot.Unknown }
-                if (allTypesKnown && allServantsKnown) {
+                    parsed.all { it.isStunned || it.servant != TeamSlot.Unknown || it.isAmbiguousDuplicate }
+                // Allow one extra poll on ambiguous same-form duplicates so any late-fading Support
+                // badge has a chance to settle, then exit cleanly instead of timing out the full cap.
+                val duplicateBadgeSettled = !hasAmbiguousDuplicate || iterations >= 2
+                if (allTypesKnown && allServantsKnown && duplicateBadgeSettled) {
+                    val wallElapsedMs = ((System.nanoTime() - wallStartNs) / 1_000_000L).coerceAtLeast(0L)
                     hook.onTraceEvent(
                         category = "attack_cards",
                         action = "early_exit",
-                        detail = "iterations=$iterations",
+                        detail = "iterations=$iterations,wallMs=$wallElapsedMs,ambiguousDup=$hasAmbiguousDuplicate",
                         elapsedMs = elapsedMs,
                         isSevere = false,
                     )
@@ -144,22 +155,28 @@ class Battle @Inject constructor(
                 }
             }
 
+            val wallElapsedMs = ((System.nanoTime() - wallStartNs) / 1_000_000L).coerceAtLeast(0L)
             val remainingMs = maxWaitMs - elapsedMs
-            if (remainingMs <= 0L) {
+            val wallRemainingMs = wallBudgetMs - wallElapsedMs
+            if (remainingMs <= 0L || wallRemainingMs <= 0L) {
                 break
             }
-            val sleepMs = CARD_EARLY_EXIT_POLL_INTERVAL_MS.coerceAtMost(remainingMs)
+            val sleepMs = CARD_EARLY_EXIT_POLL_INTERVAL_MS
+                .coerceAtMost(remainingMs)
+                .coerceAtMost(wallRemainingMs)
             sleepMs.milliseconds.wait()
             elapsedMs += sleepMs
         }
 
-        val finalRemainingMs = maxWaitMs - elapsedMs
+        val wallElapsedBeforeFinalMs = ((System.nanoTime() - wallStartNs) / 1_000_000L).coerceAtLeast(0L)
+        val finalRemainingMs = (maxWaitMs - elapsedMs).coerceAtMost(wallBudgetMs - wallElapsedBeforeFinalMs)
         if (finalRemainingMs > 0L) {
             finalRemainingMs.milliseconds.wait()
             elapsedMs += finalRemainingMs
         }
 
         // Never return a stale partial frame on timeout: emit severe trace + clear cached NPs and capture a fresh final parse.
+        val wallElapsedMs = ((System.nanoTime() - wallStartNs) / 1_000_000L).coerceAtLeast(0L)
         val timeoutSnap = runCatching {
             useColor { locations.scriptArea.getPattern("battle-vision-cards-timeout") }
         }.getOrNull()
@@ -167,7 +184,7 @@ class Battle @Inject constructor(
             hook.onTraceEvent(
                 category = "attack_cards",
                 action = "timeout",
-                detail = "maxWaitMs=$maxWaitMs,iterations=$iterations",
+                detail = "maxWaitMs=$maxWaitMs,wallBudgetMs=$wallBudgetMs,wallMs=$wallElapsedMs,iterations=$iterations",
                 elapsedMs = elapsedMs,
                 isSevere = true,
                 screenshot = timeoutSnap,

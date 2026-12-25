@@ -209,6 +209,7 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
                     affinity = affinity,
                     servant = servant,
                     fieldSlot = fieldSlot,
+                    isAmbiguousDuplicate = outcome is VisionCardOwnerOutcome.AmbiguousDuplicate,
                 )
             }
         } else {
