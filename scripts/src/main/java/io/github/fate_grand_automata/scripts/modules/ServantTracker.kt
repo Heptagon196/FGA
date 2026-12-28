@@ -13,7 +13,12 @@ import io.github.fate_grand_automata.scripts.models.skills
 import io.github.fate_grand_automata.scripts.models.toFieldSlot
 import io.github.fate_grand_automata.scripts.prefs.IBattleConfig
 import io.github.lib_automata.Pattern
+import io.github.lib_automata.Region
 import io.github.lib_automata.dagger.ScriptScope
+import io.github.lib_automata.invalidateScreenshot
+import io.github.lib_automata.isColorMode
+import io.github.lib_automata.useUninvalidatedSnap
+import io.github.lib_automata.withRegionPattern
 import javax.inject.Inject
 import kotlin.collections.mapValues
 import kotlin.time.Duration.Companion.milliseconds
@@ -87,6 +92,14 @@ interface BattleVisionHook {
      * to template matching only on explicit [VisionCardOwnerOutcome.AmbiguousDuplicate] cards.
      */
     val handlesSupportBadgeInternally: Boolean get() = false
+
+    /**
+     * True when ONNX frontline / command-card / NP recognition is enabled for this battle session.
+     * When `false`, pure-OpenCV hooks (`areBigCardsVisuallySettled`, `onTraceEvent`, and `Caster`
+     * target-modal early-exit) remain active, while [Battle], [ServantTracker], [CardParser], and
+     * [AutoBattle] skip vision color captures and treat servant face-card tracking as bypassed.
+     */
+    val isOnnxRecognitionEnabled: Boolean get() = true
 
     /**
      * Lightweight (<1ms pixel) check verifying that big command cards have finished flipping in
@@ -181,11 +194,29 @@ interface BattleVisionHook {
 }
 
 @ScriptScope
-class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battleConfig: IBattleConfig) :
+class ServantTracker @Inject constructor(
+    private val api: IFgoAutomataApi,
+    private val battleConfig: IBattleConfig,
+) :
     IFgoAutomataApi by api,
     AutoCloseable {
 
     var visionHook: BattleVisionHook? = null
+
+    /**
+     * When `true` (e.g. conditional battle runtime), forces [shouldDetectUsableNpsWithVision] to
+     * include the 3 NP crops in the Attack-screen batch even when legacy chain priority / NP spam
+     * are disabled.
+     */
+    var forceDetectUsableNpsWithVision: Boolean = false
+
+    /**
+     * True when servant face-card identification is explicitly bypassed for this run: either via
+     * [IPreferences.skipServantFaceCardCheck], or when a [BattleVisionHook] is explicitly configured
+     * with [BattleVisionHook.isOnnxRecognitionEnabled] set to `false`.
+     */
+    val isServantFaceCardCheckSkipped: Boolean
+        get() = prefs.skipServantFaceCardCheck || (visionHook?.isOnnxRecognitionEnabled == false)
 
     /**
      * True if the most recent [orderChanged] call opened a Servant details dialog
@@ -224,12 +255,23 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         _frontlineVisionLocks.putAll(detected)
     }
 
-    /** True when Stage-2A vision should also detect usable NPs in the same Attack-screen forward pass. */
+    /**
+     * True when Stage-2A vision should also detect usable NPs in the same Attack-screen forward pass.
+     * Avoids running 3 wasted NP crops (`batch-8` vs `batch-5`) when neither conditional battle nor
+     * chain-priority NP spam needs usable NP detection.
+     */
     val shouldDetectUsableNpsWithVision: Boolean
-        get() = !prefs.skipServantFaceCardCheck &&
-            visionHook != null &&
+        get() = !isServantFaceCardCheckSkipped &&
+            visionHook?.isOnnxRecognitionEnabled == true &&
             _frontlineVisionLocks.isNotEmpty() &&
-            faceCardImages.none { it.key in deployed.values }
+            faceCardImages.none { it.key in deployed.values } &&
+            (
+                forceDetectUsableNpsWithVision ||
+                    (
+                        battleConfig.useChainPriority.any { it } &&
+                            battleConfig.spam.orEmpty().any { it.np.spam != io.github.fate_grand_automata.scripts.enums.SpamEnum.None }
+                        )
+                )
 
     /** Returns cached Attack-screen usable NP cards without triggering a screenshot, or `null` on cache miss. */
     fun cachedAttackUsableNpCardsOrNull(): Set<CommandCard.NP>? = cachedAttackUsableNpCards
@@ -353,10 +395,18 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         faceCardImages.clear()
     }
 
+    private fun captureGrayPattern(region: Region, tag: String, convertToGrayscale: Boolean): Pattern =
+        if (convertToGrayscale) {
+            api.withRegionPattern(region, tag) { it.toGrayscale() }
+        } else {
+            region.getPattern(tag)
+        }
+
     private fun initStaticInCurrentSnap(
         teamSlot: TeamSlot,
         slot: FieldSlot,
         knownIsSupport: Boolean? = null,
+        convertNewPatternsToGrayscale: Boolean = false,
     ) {
         messages.log(
             ScriptLog.ServantEnteredSlot(
@@ -371,12 +421,18 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
             checkImages[teamSlot]?.close()
             checkImages[teamSlot] = TeamSlotData(
                 checkImage = mutableListOf(
-                    locations.battle.servantChangeCheckRegion(slot)
-                        .getPattern("Servant $teamSlot"),
+                    captureGrayPattern(
+                        region = locations.battle.servantChangeCheckRegion(slot),
+                        tag = "Servant $teamSlot",
+                        convertToGrayscale = convertNewPatternsToGrayscale,
+                    ),
                 ),
                 skills = slot.skills().mapIndexed { index, it ->
-                    locations.battle.imageRegion(it)
-                        .getPattern("Servant $teamSlot S${index + 1}")
+                    captureGrayPattern(
+                        region = locations.battle.imageRegion(it),
+                        tag = "Servant $teamSlot S${index + 1}",
+                        convertToGrayscale = convertNewPatternsToGrayscale,
+                    )
                 },
             )
         }
@@ -459,11 +515,11 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         preserveExistingOnPartial: Boolean = false,
         invalidatedSlot: FieldSlot? = null,
     ) {
-        val hook = visionHook ?: return
+        val hook = visionHook?.takeIf { it.isOnnxRecognitionEnabled } ?: return
         val detected = try {
             useColor {
                 useSameSnapIn {
-                    locations.scriptArea.getPattern("battle-vision-frontline").use { screenshot ->
+                    api.withRegionPattern(locations.scriptArea, "battle-vision-frontline") { screenshot ->
                         hook.detectFrontline(screenshot)
                     }
                 }
@@ -506,7 +562,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
      * @return The NP type shown in the details dialog, or null if nothing was captured or no type matched.
      */
     private fun initFaceCard(teamSlot: TeamSlot, slot: FieldSlot, addAnotherImage: Boolean = false): CardTypeEnum? {
-        if (prefs.skipServantFaceCardCheck || (!addAnotherImage && teamSlot in faceCardImages)) {
+        if (isServantFaceCardCheckSkipped || (!addAnotherImage && teamSlot in faceCardImages)) {
             return null
         }
         if (canSkipFaceCardDialog(teamSlot, slot, addAnotherImage)) {
@@ -557,7 +613,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
      */
     fun refreshNpCardType(fieldSlot: FieldSlot) {
         // Only Chain Priority plans around the NP type. Any wave may use it, so the type has to stay current.
-        if (prefs.skipServantFaceCardCheck || battleConfig.useChainPriority.none { it }) return
+        if (isServantFaceCardCheckSkipped || battleConfig.useChainPriority.none { it }) return
         // An unrecognized Servant has no NP type to plan around
         val teamSlot = _deployed[fieldSlot]?.takeUnless { it is TeamSlot.Unknown } ?: return
 
@@ -600,7 +656,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
      * when it may have changed but couldn't be read now. The last known type is used until then.
      */
     fun npCardTypeMayHaveChanged(fieldSlot: FieldSlot) {
-        if (prefs.skipServantFaceCardCheck || battleConfig.useChainPriority.none { it }) return
+        if (isServantFaceCardCheckSkipped || battleConfig.useChainPriority.none { it }) return
         val teamSlot = _deployed[fieldSlot]?.takeUnless { it is TeamSlot.Unknown } ?: return
 
         // No dialog was available after the skill. Read at the next opportunity, including Order Change.
@@ -612,11 +668,12 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         return npCardTypesToReadAgain.isDue(teamSlot)
     }
 
-    private fun checkInCurrentGraySnap(
+    private fun checkInCurrentSnap(
         slot: FieldSlot,
         pendingFaceCardInits: MutableList<Pair<TeamSlot, FieldSlot>>,
         knownPresent: Boolean? = null,
         knownIsSupport: Boolean? = null,
+        convertNewPatternsToGrayscale: Boolean = false,
     ) {
         val present = knownPresent ?: locations.battle.servantPresentRegion(slot)
             .exists(images[Images.ServantExist], similarity = 0.70)
@@ -634,7 +691,12 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         val checkImage = checkImages[teamSlot]?.checkImage
 
         if (checkImage == null) {
-            initStaticInCurrentSnap(teamSlot, slot, knownIsSupport = knownIsSupport)
+            initStaticInCurrentSnap(
+                teamSlot = teamSlot,
+                slot = slot,
+                knownIsSupport = knownIsSupport,
+                convertNewPatternsToGrayscale = convertNewPatternsToGrayscale,
+            )
             pendingFaceCardInits += teamSlot to slot
             return
         }
@@ -656,14 +718,24 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         // New run with different support
         if (wasSupport && isSupport && isDifferentServant) {
             forgetFaceCard(teamSlot)
-            initStaticInCurrentSnap(teamSlot, slot, knownIsSupport = isSupport)
+            initStaticInCurrentSnap(
+                teamSlot = teamSlot,
+                slot = slot,
+                knownIsSupport = isSupport,
+                convertNewPatternsToGrayscale = convertNewPatternsToGrayscale,
+            )
             pendingFaceCardInits += teamSlot to slot
         } else if (isDifferentServant || (wasSupport != isSupport)) {
             val newTeamSlot = servantQueue.removeFirstOrNull()
 
             if (newTeamSlot != null) {
                 _deployed[slot] = newTeamSlot
-                initStaticInCurrentSnap(newTeamSlot, slot, knownIsSupport = isSupport)
+                initStaticInCurrentSnap(
+                    teamSlot = newTeamSlot,
+                    slot = slot,
+                    knownIsSupport = isSupport,
+                    convertNewPatternsToGrayscale = convertNewPatternsToGrayscale,
+                )
                 pendingFaceCardInits += newTeamSlot to slot
             } else {
                 // Something has gone wrong with matching servants, a servant is present but we don't know which one
@@ -685,18 +757,47 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
     }
 
     private fun check(slot: FieldSlot) {
-        // If a servant is not present, that means none are left in the backline.
-        // S2 safety: if this slot was reliably vision-locked (score >= 0.65f), perform one direct
-        // re-check of ServantExist before destructively removing the slot / clearing servantQueue.
-        var present = locations.battle.servantPresentRegion(slot)
-            .exists(images[Images.ServantExist], similarity = 0.70)
-        if (!present) {
-            val lock = _frontlineVisionLocks[slot]
-            if (lock != null && lock.score >= SERVANT_EXIST_RECHECK_MIN_LOCK_SCORE) {
-                present = locations.battle.servantPresentRegion(slot)
-                    .exists(images[Images.ServantExist], similarity = 0.70)
+        val pendingFaceCardInits = mutableListOf<Pair<TeamSlot, FieldSlot>>()
+
+        // Reuse an un-invalidated post-order-change snapshot (or share one snapshot) across
+        // ServantExist, checkImage, isSupport, and initStaticInCurrentSnap (A5c).
+        var present = false
+        var needsS2Recheck = false
+        api.useUninvalidatedSnap {
+            present = locations.battle.servantPresentRegion(slot)
+                .exists(images[Images.ServantExist], similarity = 0.70)
+            if (!present) {
+                val lock = _frontlineVisionLocks[slot]
+                needsS2Recheck = lock != null && lock.score >= SERVANT_EXIST_RECHECK_MIN_LOCK_SCORE
+            }
+            if (present) {
+                checkInCurrentSnap(
+                    slot = slot,
+                    pendingFaceCardInits = pendingFaceCardInits,
+                    knownPresent = true,
+                    convertNewPatternsToGrayscale = api.isColorMode,
+                )
             }
         }
+
+        // S2 safety: if this slot was reliably vision-locked (score >= 0.65f), perform one
+        // EXPLICITLY invalidated/fresh re-check of ServantExist before destructively removing the slot.
+        if (!present && needsS2Recheck) {
+            api.invalidateScreenshot()
+            useSameSnapIn {
+                present = locations.battle.servantPresentRegion(slot)
+                    .exists(images[Images.ServantExist], similarity = 0.70)
+                if (present) {
+                    checkInCurrentSnap(
+                        slot = slot,
+                        pendingFaceCardInits = pendingFaceCardInits,
+                        knownPresent = true,
+                        convertNewPatternsToGrayscale = false,
+                    )
+                }
+            }
+        }
+
         if (!present) {
             _deployed.remove(slot)
             _frontlineVisionLocks.remove(slot)
@@ -704,56 +805,9 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
             return
         }
 
-        val teamSlot = deployed[slot] ?: return
-        if (teamSlot is TeamSlot.Unknown) return
-
-        val checkImage = checkImages[teamSlot]?.checkImage
-
-        if (checkImage == null) {
-            init(teamSlot, slot)
-            return
-        }
-
-        val visionLock = _frontlineVisionLocks[slot]
-        val visionEntityId = visionLock?.let { resolveLockEntityId(it) }
-        val knownEntityIds = visionEntityIdsByTeamSlot[teamSlot]
-        // Compare servant `entityId` (NOT `baseIconId` or `gameplayFormId`) so same-form ascension flicker
-        // or in-place skill transformations (Mélusine/Ptolemaios) update appearance hints without falsely
-        // dequeueing a reserve member from `servantQueue` (docs/avatar-vision-integration.md §9.1).
-        val isDifferentServant = if (visionEntityId != null && !knownEntityIds.isNullOrEmpty()) {
-            visionEntityId !in knownEntityIds
-        } else {
-            checkImage.none { it in locations.battle.servantChangeCheckRegion(slot) }
-        }
-        val isSupport = isSupport(slot)
-        val wasSupport = supportSlot == teamSlot
-
-        // New run with different support
-        if (wasSupport && isSupport && isDifferentServant) {
-            forgetFaceCard(teamSlot)
-            init(teamSlot, slot)
-        } else if (isDifferentServant || (wasSupport != isSupport)) {
-            val newTeamSlot = servantQueue.removeFirstOrNull()
-
-            if (newTeamSlot != null) {
-                _deployed[slot] = newTeamSlot
-                init(newTeamSlot, slot)
-            } else {
-                // Something has gone wrong with matching servants, a servant is present but we don't know which one
-                _deployed[slot] = TeamSlot.Unknown
-
-                messages.log(
-                    ScriptLog.ServantEnteredSlot(
-                        servant = TeamSlot.Unknown,
-                        slot = slot,
-                    ),
-                )
-            }
-        } else if (visionLock != null) {
-            visionBaseIconsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(visionLock.baseIconId)
-            if (visionEntityId != null) {
-                visionEntityIdsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(visionEntityId)
-            }
+        // Details-dialog clicks stay strictly OUTSIDE useSameSnapIn / useUninvalidatedSnap.
+        pendingFaceCardInits.forEach { (teamSlot, fieldSlot) ->
+            initFaceCard(teamSlot, fieldSlot)?.let { npCardTypes[teamSlot] = it }
         }
     }
 
@@ -774,7 +828,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         targets: List<ServantTarget>,
         isBattleScreenBack: Boolean,
     ): Boolean {
-        if (prefs.skipServantFaceCardCheck || battleConfig.useChainPriority.none { it }) return false
+        if (isServantFaceCardCheckSkipped || battleConfig.useChainPriority.none { it }) return false
         val teamSlot = _deployed[fieldSlot]?.takeUnless { it is TeamSlot.Unknown } ?: return false
 
         val skillRules = _frontlineVisionLocks[fieldSlot]?.npSkillChanges
@@ -877,16 +931,18 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
 
         cachedAttackUsableNpCards = null
         val pendingFaceCardInits = mutableListOf<Pair<TeamSlot, FieldSlot>>()
-        val hook = visionHook
+        val hook = visionHook?.takeIf { it.isOnnxRecognitionEnabled }
         if (hook != null) {
             val presentBySlot = mutableMapOf<FieldSlot, Boolean>()
             val supportBySlot = mutableMapOf<FieldSlot, Boolean>()
+            var recheck: List<FieldSlot> = emptyList()
 
-            // Capture ONE shared static color snapshot for frontline vision + ServantExist + ServantCheckSupport.
+            // Reuse the un-invalidated turn-start color snapshot (A4) or take ONE shared color snapshot
+            // for frontline vision + ServantExist + ServantCheckSupport + local BGR->GRAY checkImages.
             useColor {
-                useSameSnapIn {
+                api.useUninvalidatedSnap {
                     val detected = try {
-                        locations.scriptArea.getPattern("battle-vision-frontline").use { screenshot ->
+                        api.withRegionPattern(locations.scriptArea, "battle-vision-frontline") { screenshot ->
                             hook.detectFrontline(screenshot)
                         }
                     } catch (_: Exception) {
@@ -908,77 +964,58 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
                             }
                         }
                     }
-                }
-            }
 
-            // S2 safety: if ServantExist missed on the shared color snapshot for a slot that was
-            // reliably vision-locked on that exact frame (score >= 0.65f), perform a single direct
-            // re-check before destructively removing the slot / clearing servantQueue.
-            FieldSlot.list.forEach { slot ->
-                val lock = _frontlineVisionLocks[slot]
-                if (presentBySlot[slot] != true && lock != null && lock.score >= SERVANT_EXIST_RECHECK_MIN_LOCK_SCORE) {
-                    val recheckedPresent = locations.battle.servantPresentRegion(slot)
-                        .exists(images[Images.ServantExist], similarity = 0.70)
-                    if (recheckedPresent) {
-                        presentBySlot[slot] = true
-                        val teamSlot = deployed[slot]
-                        if (teamSlot != null && teamSlot !is TeamSlot.Unknown) {
-                            supportBySlot[slot] = isSupport(slot)
+                    // S2 safety: if ServantExist missed on the shared color snapshot for a slot that was
+                    // reliably vision-locked on that exact frame (score >= 0.65f), defer to an explicit
+                    // fresh grayscale re-check outside the shared color snapshot.
+                    recheck = FieldSlot.list.filter { slot ->
+                        val lock = _frontlineVisionLocks[slot]
+                        presentBySlot[slot] != true && lock != null && lock.score >= SERVANT_EXIST_RECHECK_MIN_LOCK_SCORE
+                    }
+
+                    if (recheck.isEmpty()) {
+                        FieldSlot.list.forEach { slot ->
+                            checkInCurrentSnap(
+                                slot = slot,
+                                pendingFaceCardInits = pendingFaceCardInits,
+                                knownPresent = presentBySlot[slot],
+                                knownIsSupport = supportBySlot[slot],
+                                convertNewPatternsToGrayscale = true,
+                            )
                         }
                     }
                 }
             }
 
-            // Determine whether any slot needs a grayscale checkImage comparison or initial grayscale capture
-            // (checkImages/skills MUST stay grayscale for SkillSpam & servantTransformed).
-            val needsGrayscaleSnap = FieldSlot.list.any { slot ->
-                if (presentBySlot[slot] != true) return@any false
-                val teamSlot = deployed[slot] ?: return@any false
-                if (teamSlot is TeamSlot.Unknown) return@any false
-                if (checkImages[teamSlot]?.checkImage == null) return@any true
-                val visionEntityId = _frontlineVisionLocks[slot]?.let { resolveLockEntityId(it) }
-                val knownEntityIds = visionEntityIdsByTeamSlot[teamSlot]
-                if (visionEntityId == null || knownEntityIds.isNullOrEmpty()) return@any true
-                val isDifferentServant = visionEntityId !in knownEntityIds
-                val isSupport = supportBySlot[slot] == true
-                val wasSupport = supportSlot == teamSlot
-                isDifferentServant || (wasSupport != isSupport)
-            }
-
-            if (needsGrayscaleSnap) {
+            if (recheck.isNotEmpty()) {
                 useSameSnapIn {
+                    recheck.forEach { slot ->
+                        val recheckedPresent = locations.battle.servantPresentRegion(slot)
+                            .exists(images[Images.ServantExist], similarity = 0.70)
+                        if (recheckedPresent) {
+                            presentBySlot[slot] = true
+                            val teamSlot = deployed[slot]
+                            if (teamSlot != null && teamSlot !is TeamSlot.Unknown) {
+                                supportBySlot[slot] = isSupport(slot)
+                            }
+                        }
+                    }
                     FieldSlot.list.forEach { slot ->
-                        checkInCurrentGraySnap(
+                        checkInCurrentSnap(
                             slot = slot,
                             pendingFaceCardInits = pendingFaceCardInits,
                             knownPresent = presentBySlot[slot],
                             knownIsSupport = supportBySlot[slot],
+                            convertNewPatternsToGrayscale = false,
                         )
-                    }
-                }
-            } else {
-                FieldSlot.list.forEach { slot ->
-                    if (presentBySlot[slot] != true) {
-                        _deployed.remove(slot)
-                        _frontlineVisionLocks.remove(slot)
-                        servantQueue.clear()
-                    } else {
-                        val teamSlot = deployed[slot]
-                        val visionLock = _frontlineVisionLocks[slot]
-                        if (teamSlot != null && teamSlot !is TeamSlot.Unknown && visionLock != null) {
-                            visionBaseIconsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(visionLock.baseIconId)
-                            resolveLockEntityId(visionLock)?.let { ent ->
-                                visionEntityIdsByTeamSlot.getOrPut(teamSlot) { mutableSetOf() }.add(ent)
-                            }
-                        }
                     }
                 }
             }
         } else {
-            // Vanilla FGA: share ONE grayscale snapshot across all 3 slots for static existence/support/checkImage checks.
-            useSameSnapIn {
+            // Vanilla FGA: reuse the un-invalidated turn-start grayscale snapshot or take ONE shared snapshot.
+            api.useUninvalidatedSnap {
                 FieldSlot.list.forEach { slot ->
-                    checkInCurrentGraySnap(slot, pendingFaceCardInits)
+                    checkInCurrentSnap(slot, pendingFaceCardInits, convertNewPatternsToGrayscale = false)
                 }
             }
         }
@@ -1036,7 +1073,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
     }
 
     fun faceCardsGroupedByServant(): Map<TeamSlot, Collection<CommandCard.Face>> {
-        if (prefs.skipServantFaceCardCheck) {
+        if (isServantFaceCardCheckSkipped) {
             return emptyMap()
         }
 
@@ -1091,7 +1128,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
     }
 
     fun npCardsDetectedUsingServantFaces(): Set<CommandCard.NP> {
-        if (prefs.skipServantFaceCardCheck) {
+        if (isServantFaceCardCheckSkipped) {
             return emptySet()
         }
 
@@ -1100,12 +1137,12 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         val deployedServants = faceCardImages
             .filterKeys { it in deployed.values }
 
-        val hook = visionHook
+        val hook = visionHook?.takeIf { it.isOnnxRecognitionEnabled }
         if (deployedServants.isEmpty() && hook != null && _frontlineVisionLocks.isNotEmpty()) {
             val visionDetected = try {
                 useColor {
-                    useSameSnapIn {
-                        locations.scriptArea.getPattern("battle-vision-np-cards").use { screenshot ->
+                    api.useUninvalidatedSnap {
+                        api.withRegionPattern(locations.scriptArea, "battle-vision-np-cards") { screenshot ->
                             hook.detectUsableNpCards(screenshot, frontlineVisionLocks)
                         }
                     }
@@ -1114,32 +1151,36 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
                 null
             }
             if (visionDetected != null) {
+                cachedAttackUsableNpCards = visionDetected
                 return visionDetected
             }
         }
 
         val npCards = CommandCard.NP.list.toSet()
 
-        val scores = npCards
-            .map { npCard ->
-                npCard to deployedServants
-                    .filterKeys { it.toFieldSlot() == npCard.toFieldSlot() }
-                    .mapValues { (_, images) ->
-                        images.maxOf { image ->
-                            // Searching at the configured similarity makes every value of the setting take effect
-                            locations.attack.servantNPMatchRegion(npCard)
-                                .find(image, prefs.npCardDetectionSimilarity)?.score ?: 0.0
+        val result = api.useUninvalidatedSnap {
+            val scores = npCards
+                .map { npCard ->
+                    npCard to deployedServants
+                        .filterKeys { it.toFieldSlot() == npCard.toFieldSlot() }
+                        .mapValues { (_, images) ->
+                            images.maxOf { image ->
+                                // Searching at the configured similarity makes every value of the setting take effect
+                                locations.attack.servantNPMatchRegion(npCard)
+                                    .find(image, prefs.npCardDetectionSimilarity)?.score ?: 0.0
+                            }
                         }
-                    }
-                    .values
-            }
-        val result = scores
-            .filter { (_, values) ->
-                values.filter { it >= prefs.npCardDetectionSimilarity }.maxByOrNull { it } != null
-            }
-            .map { it.first }
-            .toSet()
+                        .values
+                }
+            scores
+                .filter { (_, values) ->
+                    values.filter { it >= prefs.npCardDetectionSimilarity }.maxByOrNull { it } != null
+                }
+                .map { it.first }
+                .toSet()
+        }
 
+        cachedAttackUsableNpCards = result
         return result
     }
 
@@ -1155,7 +1196,7 @@ class ServantTracker @Inject constructor(api: IFgoAutomataApi, private val battl
         val checkImage = checkImages[teamSlot]?.checkImage ?: return
         val portraitRegion = locations.battle.servantChangeCheckRegion(fieldSlot)
 
-        if (visionHook != null) {
+        if (visionHook?.isOnnxRecognitionEnabled == true) {
             val previousLock = _frontlineVisionLocks[fieldSlot]
             refreshVisionFrontline()
             val updatedLock = _frontlineVisionLocks[fieldSlot]

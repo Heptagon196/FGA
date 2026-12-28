@@ -9,7 +9,11 @@ class ResizedScreenshotProvider(
 
     override fun takeScreenshot(): Pattern {
         val shot = original.takeScreenshot()
-        shot.resize(resizeTarget, shot.size * scale)
+        try {
+            shot.resize(resizeTarget, shot.size * scale)
+        } finally {
+            original.releaseLastScreenshot()
+        }
         return resizeTarget
     }
 

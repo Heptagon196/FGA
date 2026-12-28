@@ -15,13 +15,48 @@ import javax.inject.Inject
 import kotlin.time.Duration.Companion.seconds
 
 @ScriptScope
-class SkillSpam @Inject constructor(
+class SkillSpam private constructor(
     api: IFgoAutomataApi,
     private val servantTracker: ServantTracker,
     private val state: BattleState,
-    private val spamConfig: SpamConfigPerTeamSlot,
+    private val planHolder: BattleRunPlanHolder?,
+    private val fallbackSpamConfig: SpamConfigPerTeamSlot?,
     private val caster: Caster,
 ) : IFgoAutomataApi by api {
+    @Inject
+    constructor(
+        api: IFgoAutomataApi,
+        servantTracker: ServantTracker,
+        state: BattleState,
+        planHolder: BattleRunPlanHolder,
+        caster: Caster,
+    ) : this(
+        api = api,
+        servantTracker = servantTracker,
+        state = state,
+        planHolder = planHolder,
+        fallbackSpamConfig = null,
+        caster = caster,
+    )
+
+    constructor(
+        api: IFgoAutomataApi,
+        servantTracker: ServantTracker,
+        state: BattleState,
+        spamConfig: SpamConfigPerTeamSlot,
+        caster: Caster,
+    ) : this(
+        api = api,
+        servantTracker = servantTracker,
+        state = state,
+        planHolder = null,
+        fallbackSpamConfig = spamConfig,
+        caster = caster,
+    )
+
+    private val spamConfig: SpamConfigPerTeamSlot
+        get() = planHolder?.current?.spamConfig ?: fallbackSpamConfig!!
+
     companion object {
         val skillSpamDelay = 0.25.seconds
     }

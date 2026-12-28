@@ -34,17 +34,28 @@ class ScreenshotDrops @Inject constructor(
 
         try {
             for (i in 0..1) {
-                useColor {
-                    if (prefs.screenshotDropsUnmodified) {
+                var hasScrollbar = false
+                if (prefs.screenshotDropsUnmodified) {
+                    useColor {
                         // The capture service lends this frame only until its next capture.
                         drops.add(screenshotService.takeScreenshot().copy())
-                    } else {
-                        drops.add(locations.scriptArea.getPattern())
+                    }
+                    if (i == 0) {
+                        hasScrollbar = images[Images.DropScrollbar] in locations.resultDropScrollbarRegion
+                    }
+                } else {
+                    useColor {
+                        useSameSnapIn {
+                            drops.add(locations.scriptArea.getPattern())
+                            if (i == 0) {
+                                hasScrollbar = images[Images.DropScrollbar] in locations.resultDropScrollbarRegion
+                            }
+                        }
                     }
                 }
 
                 // check if we need to scroll to see more drops
-                if (i == 0 && images[Images.DropScrollbar] in locations.resultDropScrollbarRegion) {
+                if (i == 0 && hasScrollbar) {
                     // scroll to end
                     locations.resultDropScrollEndClick.click()
                 } else {

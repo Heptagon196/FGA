@@ -92,6 +92,19 @@ class Locations @Inject constructor(
         return listOf(scrollBarLoc, resourceLoc)
     }
 
+    /**
+     * Card body region (to the right of the item icon) for each refill resource row after
+     * scrolling with [locate]. Enabled FGO rows render bright white/cream (~240/255), whereas
+     * disabled/greyed-out rows (e.g. 0 held or Copper < 4 for a 40 AP quest) render dimmed (~100/255).
+     */
+    fun refillResourceRowRegion(refillResource: RefillResourceEnum): Region = when (refillResource) {
+        RefillResourceEnum.Copper -> Region(-300, 910, 800, 100)
+        RefillResourceEnum.Bronze -> Region(-300, 1110, 800, 60)
+        RefillResourceEnum.Silver -> Region(-300, 852, 800, 100)
+        RefillResourceEnum.Gold -> Region(-300, 564, 800, 100)
+        RefillResourceEnum.SQ -> Region(-300, 275, 800, 100)
+    }.xFromCenter()
+
     val selectedPartyRegion = Region(-370, 62, 740, 72).xFromCenter()
 
     val partySelectionArray: List<Location> = (0..14).map {

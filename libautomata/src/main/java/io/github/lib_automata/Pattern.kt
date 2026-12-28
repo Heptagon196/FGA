@@ -65,6 +65,12 @@ interface Pattern : AutoCloseable {
      */
     fun copy(): Pattern
 
+    /**
+     * Returns an owned 1-channel grayscale copy of this image (or a copy if already grayscale).
+     * Implementations that support color images should override this to convert locally via BGR/BGRA -> GRAY.
+     */
+    fun toGrayscale(): Pattern = copy()
+
     fun threshold(value: Double): Pattern
 
     fun isWhite(): Boolean

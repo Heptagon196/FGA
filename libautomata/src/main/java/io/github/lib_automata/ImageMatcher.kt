@@ -15,6 +15,14 @@ interface ImageMatcher {
      */
     fun exists(region: Region, image: Pattern, timeout: Duration = Duration.ZERO, similarity: Double? = null): Boolean
 
+    fun exists(
+        region: Region,
+        image: Pattern,
+        timeout: Duration = Duration.ZERO,
+        similarity: Double? = null,
+        initialDelay: Duration,
+    ): Boolean = exists(region, image, timeout, similarity)
+
     /**
      * Waits until the given image cannot be found in the [Region] anymore.
      *
@@ -23,6 +31,14 @@ interface ImageMatcher {
      * @param similarity the minimum similarity for this search
      */
     fun waitVanish(region: Region, image: Pattern, timeout: Duration, similarity: Double? = null): Boolean
+
+    fun waitVanish(
+        region: Region,
+        image: Pattern,
+        timeout: Duration,
+        similarity: Double? = null,
+        initialDelay: Duration,
+    ): Boolean = waitVanish(region, image, timeout, similarity)
 
     /**
      * Searches for all occurrences of a given image in the [Region].
@@ -78,10 +94,19 @@ class RealImageMatcher @Inject constructor(
      * @return `true` if the function returned `true` at some point, `false` if the timeout was
      * reached
      */
-    private fun checkConditionLoop(condition: () -> Boolean, timeout: Duration = Duration.ZERO): Boolean {
-        // TODO throw exception if useSameSnapIn is active and timeout > 0
-
+    private fun checkConditionLoop(
+        condition: () -> Boolean,
+        timeout: Duration = Duration.ZERO,
+        initialDelay: Duration = Duration.ZERO,
+    ): Boolean {
         val endTimeMark = TimeSource.Monotonic.markNow() + timeout
+
+        if (initialDelay.isPositive() && timeout.isPositive()) {
+            val clampedDelay = initialDelay.coerceAtMost(timeout)
+            wait(clampedDelay, applyMultiplier = false)
+            screenshotManager.invalidate()
+            exitManager.checkExitRequested()
+        }
 
         while (true) {
             val scanStart = TimeSource.Monotonic.markNow()
@@ -103,6 +128,8 @@ class RealImageMatcher @Inject constructor(
             if (timeToWait.isPositive()) {
                 wait(timeToWait)
             }
+            // A slow scan can consume the entire interval. Its retry still needs a fresh frame.
+            screenshotManager.invalidate()
         }
 
         return false
@@ -116,11 +143,41 @@ class RealImageMatcher @Inject constructor(
         )
     }
 
+    override fun exists(
+        region: Region,
+        image: Pattern,
+        timeout: Duration,
+        similarity: Double?,
+        initialDelay: Duration,
+    ): Boolean {
+        exitManager.checkExitRequested()
+        return checkConditionLoop(
+            condition = { region.existsNow(image, similarity) },
+            timeout = timeout,
+            initialDelay = initialDelay,
+        )
+    }
+
     override fun waitVanish(region: Region, image: Pattern, timeout: Duration, similarity: Double?): Boolean {
         exitManager.checkExitRequested()
         return checkConditionLoop(
             { !region.existsNow(image, similarity) },
             timeout,
+        )
+    }
+
+    override fun waitVanish(
+        region: Region,
+        image: Pattern,
+        timeout: Duration,
+        similarity: Double?,
+        initialDelay: Duration,
+    ): Boolean {
+        exitManager.checkExitRequested()
+        return checkConditionLoop(
+            condition = { !region.existsNow(image, similarity) },
+            timeout = timeout,
+            initialDelay = initialDelay,
         )
     }
 
@@ -191,18 +248,6 @@ class RealImageMatcher @Inject constructor(
                 }
             }
         }
-        return checkConditionLoop(
-            {
-                // debug rectangles will cause errors so activate useSameSnapIn if it's not already active
-                if (!screenshotManager.usePreviousSnap) {
-                    screenshotManager.useSameSnapIn {
-                        imageCheck()
-                    }
-                } else {
-                    imageCheck()
-                }
-            },
-            timeout,
-        )
+        return checkConditionLoop({ screenshotManager.useSameSnapIn { imageCheck() } }, timeout)
     }
 }

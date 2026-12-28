@@ -23,11 +23,38 @@ interface ExtendedSupportHook {
 }
 
 @ScriptScope
-class Support @Inject constructor(
+class Support private constructor(
     private val decider: SupportModeDecider,
     private val loop: SupportSelectionLoop,
-    private val supportPrefs: ISupportPreferences,
+    private val planHolder: BattleRunPlanHolder?,
+    private val fallbackSupportPrefs: ISupportPreferences?,
 ) {
+    @Inject
+    constructor(
+        decider: SupportModeDecider,
+        loop: SupportSelectionLoop,
+        planHolder: BattleRunPlanHolder,
+    ) : this(
+        decider = decider,
+        loop = loop,
+        planHolder = planHolder,
+        fallbackSupportPrefs = null,
+    )
+
+    constructor(
+        decider: SupportModeDecider,
+        loop: SupportSelectionLoop,
+        supportPrefs: ISupportPreferences,
+    ) : this(
+        decider = decider,
+        loop = loop,
+        planHolder = null,
+        fallbackSupportPrefs = supportPrefs,
+    )
+
+    private val supportPrefs: ISupportPreferences
+        get() = planHolder?.current?.supportPrefs ?: fallbackSupportPrefs!!
+
     companion object {
         const val SUPPORT_REGION_TOOL_SIMILARITY = 0.75
     }

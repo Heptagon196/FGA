@@ -10,13 +10,26 @@ import io.github.fate_grand_automata.scripts.models.FieldSlot
 import io.github.fate_grand_automata.scripts.models.ParsedCard
 import io.github.fate_grand_automata.scripts.models.TeamSlot
 import io.github.lib_automata.dagger.ScriptScope
+import io.github.lib_automata.withRegionPattern
 import javax.inject.Inject
 
 @ScriptScope
-class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTracker: ServantTracker) :
+class CardParser @Inject constructor(
+    private val api: IFgoAutomataApi,
+    private val servantTracker: ServantTracker,
+) :
     IFgoAutomataApi by api {
 
     var visionHook: BattleVisionHook? = null
+
+    internal val requiresColorFrame: Boolean
+        get() {
+            val activeHook = visionHook ?: servantTracker.visionHook
+            return activeHook != null &&
+                activeHook.isOnnxRecognitionEnabled &&
+                !servantTracker.isServantFaceCardCheckSkipped &&
+                servantTracker.frontlineVisionLocks.isNotEmpty()
+        }
 
     private fun CommandCard.Face.affinity(): CardAffinityEnum {
         val region = locations.attack.affinityRegion(this)
@@ -67,8 +80,8 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
     }
 
     fun parse(): List<ParsedCard> {
-        val activeVisionHook = visionHook ?: servantTracker.visionHook
-        val frontlineLocks = if (activeVisionHook != null && !prefs.skipServantFaceCardCheck) {
+        val activeVisionHook = (visionHook ?: servantTracker.visionHook)?.takeIf { it.isOnnxRecognitionEnabled }
+        val frontlineLocks = if (activeVisionHook != null && !servantTracker.isServantFaceCardCheckSkipped) {
             servantTracker.frontlineVisionLocks
         } else {
             emptyMap()
@@ -126,7 +139,7 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
                     val attackResult = try {
                         useColor {
                             useSameSnapIn {
-                                locations.scriptArea.getPattern("battle-vision-command-cards").use { screenshot ->
+                                api.withRegionPattern(locations.scriptArea, "battle-vision-command-cards") { screenshot ->
                                     activeVisionHook.detectCommandCardsAndUsableNps(
                                         screenshot = screenshot,
                                         frontline = frontlineLocks,
@@ -263,7 +276,7 @@ class CardParser @Inject constructor(api: IFgoAutomataApi, private val servantTr
                         true
                     }
 
-                    it.servant is TeamSlot.Unknown && !prefs.skipServantFaceCardCheck -> {
+                    it.servant is TeamSlot.Unknown && !servantTracker.isServantFaceCardCheckSkipped -> {
                         unknownServants = true
                         true
                     }

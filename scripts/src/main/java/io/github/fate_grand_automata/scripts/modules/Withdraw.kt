@@ -12,21 +12,25 @@ class Withdraw @Inject constructor(api: IFgoAutomataApi) : IFgoAutomataApi by ap
     var count = 0
         private set
 
+    var withdrewLastRun = false
+
     /**
      * Checks if the window for withdrawing from the battle exists.
      */
     fun needsToWithdraw() = images[Images.Withdraw] in locations.withdrawRegion
 
     /**
-     * Handles withdrawing from battle. Depending on whether withdraw is enabled, the script either
-     * withdraws automatically or stops completely.
+     * Handles withdrawing from battle. Depending on whether withdraw is enabled (or explicitly
+     * forced by host arbitration via [force]), the script either withdraws automatically or stops.
+     * Strictly clicks Withdraw -> Accept -> Close; NEVER clicks SQ/Command Spell revive.
      */
-    fun withdraw() {
-        if (!prefs.withdrawEnabled) {
+    fun withdraw(force: Boolean = false) {
+        if (!force && !prefs.withdrawEnabled) {
             throw AutoBattle.BattleExitException(AutoBattle.ExitReason.WithdrawDisabled)
         }
 
-        // Withdraw Region can vary depending on if you have Command Spells/Quartz
+        // Intentionally confirm on a fresh screenshot before executing a destructive withdrawal,
+        // so a vanished prompt (FgaScriptSessionTest.vanishedWithdrawalPromptIsNotClickedOrCounted) is never clicked.
         val withdrawRegion = locations.withdrawRegion.find(images[Images.Withdraw])
             ?: return
 
@@ -43,5 +47,6 @@ class Withdraw @Inject constructor(api: IFgoAutomataApi) : IFgoAutomataApi by ap
         locations.withdrawCloseClick.click()
 
         ++count
+        withdrewLastRun = true
     }
 }

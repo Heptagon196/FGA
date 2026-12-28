@@ -22,5 +22,7 @@ class SupportClassPicker @Inject constructor(
         screen.delay(0.5.seconds)
     }
 
+    fun isClassSelectionNeeded(): Boolean = supportPrefs.supportClass != SupportClass.None
+
     fun shouldAlsoCheckAll() = supportPrefs.alsoCheckAll && supportPrefs.supportClass.canAlsoCheckAll
 }

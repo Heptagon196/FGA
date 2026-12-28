@@ -23,4 +23,11 @@ interface ScreenshotService : AutoCloseable {
      * [takeScreenshot] sets them up again. Does nothing unless the capture can be restarted cheaply.
      */
     fun releaseBetweenRuns() {}
+
+    /**
+     * Releases the borrowed screenshot returned by the most recent [takeScreenshot] call once a
+     * wrapper (e.g. [ResizedScreenshotProvider]) has finished scaling it into its own buffer.
+     * Implementations that hold a full-resolution native image can free it immediately here.
+     */
+    fun releaseLastScreenshot() {}
 }

@@ -69,6 +69,8 @@ class BattleShuffleTest {
             every { config.shuffleCardsWave } returns wave
             every { api.prefs.selectedServerConfigPref.shouldLimitRuns } returns false
             every { api.useSameSnapIn<Unit>(any()) } answers { firstArg<() -> Unit>()() }
+            every { api.useColor<Unit>(any()) } answers { firstArg<() -> Unit>()() }
+            every { tracker.visionHook } returns null
             every { api.locations.battle.attackClick } returns Location(11, 12)
             every { api.locations.attack.backClick } returns Location(21, 22)
             with(api) {

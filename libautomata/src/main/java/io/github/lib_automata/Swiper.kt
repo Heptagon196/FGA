@@ -16,8 +16,10 @@ class RealSwiper @Inject constructor(
     private val gestureService: GestureService,
     private val platformImpl: PlatformImpl,
     private val transform: Transformer,
+    private val screenshotManager: ScreenshotManager? = null,
 ) : Swiper {
     override fun invoke(start: Location, end: Location) {
+        screenshotManager?.invalidate()
         val endX = lerp(
             start.x,
             end.x,

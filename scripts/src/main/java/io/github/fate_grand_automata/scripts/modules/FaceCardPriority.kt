@@ -9,10 +9,32 @@ import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 
 @ScriptScope
-class FaceCardPriority @Inject constructor(
-    private val cardPriority: CardPriorityPerWave,
-    private val servantPriority: ServantPriorityPerWave,
+class FaceCardPriority private constructor(
+    private val planHolder: BattleRunPlanHolder?,
+    private val fallbackCardPriority: CardPriorityPerWave?,
+    private val fallbackServantPriority: ServantPriorityPerWave?,
 ) {
+    @Inject
+    constructor(planHolder: BattleRunPlanHolder) : this(
+        planHolder = planHolder,
+        fallbackCardPriority = null,
+        fallbackServantPriority = null,
+    )
+
+    constructor(
+        cardPriority: CardPriorityPerWave,
+        servantPriority: ServantPriorityPerWave,
+    ) : this(
+        planHolder = null,
+        fallbackCardPriority = cardPriority,
+        fallbackServantPriority = servantPriority,
+    )
+
+    private val cardPriority: CardPriorityPerWave
+        get() = planHolder?.current?.cardPriority ?: fallbackCardPriority!!
+
+    private val servantPriority: ServantPriorityPerWave
+        get() = planHolder?.current?.servantPriority ?: fallbackServantPriority!!
 
     private fun applyCardPriority(cards: List<ParsedCard>, stage: Int): List<ParsedCard> {
         val groupedByScore = cards.groupBy { CardScore(it.type, it.affinity) }

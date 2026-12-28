@@ -9,12 +9,13 @@ class ColorManager @Inject constructor() {
         private set
 
     fun <T> useColor(block: () -> T): T {
+        val previous = isColor
         try {
             isColor = true
 
             return block()
         } finally {
-            isColor = false
+            isColor = previous
         }
     }
 }

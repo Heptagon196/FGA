@@ -18,20 +18,96 @@ import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 
 @ScriptScope
-class Card @Inject constructor(
+class Card private constructor(
     api: IFgoAutomataApi,
     private val servantTracker: ServantTracker,
     private val state: BattleState,
-    private val spamConfig: SpamConfigPerTeamSlot,
+    private val planHolder: BattleRunPlanHolder?,
+    private val fallbackSpamConfig: SpamConfigPerTeamSlot?,
     private val caster: Caster,
     private val parser: CardParser,
     private val priority: FaceCardPriority,
-    private val battleConfig: IBattleConfig,
+    private val fallbackBattleConfig: IBattleConfig?,
     private val lastCardRecovery: LastFaceCardRecovery,
 ) : IFgoAutomataApi by api {
+    @Inject
+    constructor(
+        api: IFgoAutomataApi,
+        servantTracker: ServantTracker,
+        state: BattleState,
+        planHolder: BattleRunPlanHolder,
+        caster: Caster,
+        parser: CardParser,
+        priority: FaceCardPriority,
+        lastCardRecovery: LastFaceCardRecovery,
+    ) : this(
+        api = api,
+        servantTracker = servantTracker,
+        state = state,
+        planHolder = planHolder,
+        fallbackSpamConfig = null,
+        caster = caster,
+        parser = parser,
+        priority = priority,
+        fallbackBattleConfig = null,
+        lastCardRecovery = lastCardRecovery,
+    )
 
-    fun readCommandCards(): List<ParsedCard> = useSameSnapIn {
-        parser.parse()
+    constructor(
+        api: IFgoAutomataApi,
+        servantTracker: ServantTracker,
+        state: BattleState,
+        spamConfig: SpamConfigPerTeamSlot,
+        caster: Caster,
+        parser: CardParser,
+        priority: FaceCardPriority,
+        battleConfig: IBattleConfig,
+        lastCardRecovery: LastFaceCardRecovery,
+    ) : this(
+        api = api,
+        servantTracker = servantTracker,
+        state = state,
+        planHolder = null,
+        fallbackSpamConfig = spamConfig,
+        caster = caster,
+        parser = parser,
+        priority = priority,
+        fallbackBattleConfig = battleConfig,
+        lastCardRecovery = lastCardRecovery,
+    )
+
+    private val spamConfig: SpamConfigPerTeamSlot
+        get() = planHolder?.current?.spamConfig ?: fallbackSpamConfig!!
+
+    private val battleConfig: IBattleConfig
+        get() = planHolder?.current?.battleConfig ?: fallbackBattleConfig!!
+
+    private fun shouldPrecomputeSpamNps(parsed: List<ParsedCard>): Boolean {
+        if (servantTracker.isServantFaceCardCheckSkipped) return false
+        if (servantTracker.cachedAttackUsableNpCardsOrNull() != null) return false
+        val chainEnabled = battleConfig.useChainPriority
+            .takeIf { it.isNotEmpty() }
+            ?.get(state.stage.coerceIn(battleConfig.useChainPriority.indices))
+            ?: false
+        if (!chainEnabled || spamNps.isEmpty()) return false
+        return parsed.size == 5 && parsed.all { it.isStunned || it.type != CardTypeEnum.Unknown }
+    }
+
+    fun readCommandCards(): List<ParsedCard> {
+        val readAndPrecompute = {
+            val parsed = parser.parse()
+            // A8: Precompute face-card NP detection on the same Attack snapshot so pickCards()
+            // never takes 3-6 extra screenshots after clickAttack() exits useSameSnapIn.
+            if (shouldPrecomputeSpamNps(parsed)) {
+                servantTracker.npCardsDetectedUsingServantFaces()
+            }
+            parsed
+        }
+        return if (parser.requiresColorFrame) {
+            useColor { useSameSnapIn(readAndPrecompute) }
+        } else {
+            useSameSnapIn(readAndPrecompute)
+        }
     }
 
     private val spamNps: Set<CommandCard.NP>

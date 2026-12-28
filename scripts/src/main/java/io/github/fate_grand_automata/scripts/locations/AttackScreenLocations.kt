@@ -20,7 +20,8 @@ class AttackScreenLocations @Inject constructor(scriptAreaTransforms: IScriptAre
 
     fun clickLocation(card: CommandCard) = when (card) {
         is CommandCard.Face -> clickLocation(card)
-        CommandCard.NP.A -> Location(-280, 220)
+        // Centered on Slot 1 NP card (symmetric with NP.C at +460, y=400; matches servantNPMatchRegion center -470)
+        CommandCard.NP.A -> Location(-460, 400)
         CommandCard.NP.B -> Location(20, 400)
         CommandCard.NP.C -> Location(460, 400)
     }.xFromCenter()

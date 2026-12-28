@@ -22,6 +22,7 @@ class ScreenshotDropsSelectionTest {
         val scrollEnd = Location(2320, 1200)
         var captures = 0
         var crops = 0
+        var sameSnapBlocks = 0
         var failSecondCapture = false
         var hidden = false
         val screenshot: ScreenshotDrops
@@ -34,6 +35,10 @@ class ScreenshotDropsSelectionTest {
             every { api.locations.resultDropScrollEndClick } returns scrollEnd
             every { api.images[Images.DropScrollbar] } returns scrollImage
             every { api.useColor<Unit>(any()) } answers { assertTrue(hidden); firstArg<() -> Unit>()() }
+            every { api.useSameSnapIn<Unit>(any()) } answers {
+                sameSnapBlocks++
+                firstArg<() -> Unit>()()
+            }
             every { capture.takeScreenshot() } answers {
                 captures++
                 if (failSecondCapture && captures == 2) error("second capture failed")
@@ -65,6 +70,7 @@ class ScreenshotDropsSelectionTest {
         f.screenshot.screenshotDrops()
         verify(exactly = 1) { f.storage.dropScreenshot(listOf(f.cropFirst, f.cropSecond)) }
         verify(exactly = 0) { f.capture.takeScreenshot() }
+        assertEquals(2, f.sameSnapBlocks, "Processed drop pages must share useColor { useSameSnapIn } with DropScrollbar check")
         assertFalse(f.hidden)
     }
 

@@ -15,6 +15,10 @@ import io.github.fate_grand_automata.scripts.models.battle.BattleState
 import io.github.lib_automata.Location
 import io.github.lib_automata.Pattern
 import io.github.lib_automata.dagger.ScriptScope
+import io.github.lib_automata.existsAfterDelay
+import io.github.lib_automata.useUninvalidatedSnap
+import io.github.lib_automata.withRegionPattern
+import io.github.lib_automata.withUninvalidatedSnap
 import javax.inject.Inject
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -22,11 +26,17 @@ import kotlin.time.Duration.Companion.seconds
 
 @ScriptScope
 class Caster @Inject constructor(
-    api: IFgoAutomataApi,
+    private val api: IFgoAutomataApi,
     private val state: BattleState,
     private val servantTracker: ServantTracker,
 ) : IFgoAutomataApi by api {
     private var skillConfirmation: Boolean? = null
+
+    // Both scripted and conditional attacks use the same caster. Only the first three
+    // picks count, since scripted attacks may tap additional fallback face cards.
+    internal var attackOrder = ""
+
+    var telemetryHook: BattleTelemetryHook? = null
 
     /**
      * True when the most recent [castServantSkill], [castMasterSkill], [castCommandSpell], or [orderChange]
@@ -60,7 +70,14 @@ class Caster @Inject constructor(
         val img = images[Images.BattleScreen]
         // slow devices need this. do not remove.
         val vanished = locations.battle.screenCheckRegion.waitVanish(img, 2.seconds)
-        val returned = locations.battle.screenCheckRegion.exists(img, timeout)
+        // A5a: when BattleScreen visibly vanished, skip the guaranteed-miss t=0ms poll.
+        val initialDelay = if (vanished) ANIMATION_RETURN_INITIAL_DELAY_MS.milliseconds else Duration.ZERO
+        val returned = api.existsAfterDelay(
+            region = locations.battle.screenCheckRegion,
+            image = img,
+            timeout = timeout,
+            initialDelay = initialDelay,
+        )
         return AnimationWaitResult(
             battleScreenVanished = vanished,
             battleScreenReturned = returned,
@@ -79,7 +96,9 @@ class Caster @Inject constructor(
         if (skillConfirmation == true) {
             val beforeOkModal = if (captureBeforeOk) {
                 runCatching {
-                    locations.battle.skillTargetModalRegion.getPattern("skill-modal-before")
+                    api.withUninvalidatedSnap {
+                        locations.battle.skillTargetModalRegion.getPattern("skill-modal-before")
+                    }
                 }.getOrNull()
             } else {
                 null
@@ -111,7 +130,9 @@ class Caster @Inject constructor(
                 targets.firstOrNull()?.let { it != ServantTarget.Transform } == true
             ) {
                 beforeModal = runCatching {
-                    locations.battle.skillTargetModalRegion.getPattern("skill-modal-before")
+                    api.withUninvalidatedSnap {
+                        locations.battle.skillTargetModalRegion.getPattern("skill-modal-before")
+                    }
                 }.getOrNull()
             }
 
@@ -158,7 +179,9 @@ class Caster @Inject constructor(
                 val nextTarget = targets.getOrNull(index + 1)
                 if (modalEarlyExitEligible && nextTarget != null && nextTarget != ServantTarget.Transform) {
                     beforeModal = runCatching {
-                        locations.battle.skillTargetModalRegion.getPattern("skill-modal-before")
+                        api.withUninvalidatedSnap {
+                            locations.battle.skillTargetModalRegion.getPattern("skill-modal-before")
+                        }
                     }.getOrNull()
                 }
 
@@ -203,6 +226,7 @@ class Caster @Inject constructor(
                 isBattleScreenBack &&
                 !detailsDialogOpened
         }
+        telemetryHook?.onSkillCast(skill, targets)
     }
 
     private fun Skill.Servant.fieldSlot() = when (this) {
@@ -369,20 +393,27 @@ class Caster @Inject constructor(
                 elapsedMs += finalRemainingMs
             }
 
-            val timeoutSnap = runCatching {
-                useColor { locations.scriptArea.getPattern("battle-vision-skill-modal-timeout") }
-            }.getOrNull()
-            try {
+            runCatching {
+                useColor {
+                    api.withRegionPattern(locations.scriptArea, "battle-vision-skill-modal-timeout") { timeoutSnap ->
+                        hook.onTraceEvent(
+                            category = "skill_target_modal",
+                            action = "timeout",
+                            detail = "target=$target,index=$targetIndex,maxWaitMs=$maxWaitMs,iterations=$iterations",
+                            elapsedMs = elapsedMs,
+                            isSevere = true,
+                            screenshot = timeoutSnap,
+                        )
+                    }
+                }
+            }.onFailure {
                 hook.onTraceEvent(
                     category = "skill_target_modal",
                     action = "timeout",
                     detail = "target=$target,index=$targetIndex,maxWaitMs=$maxWaitMs,iterations=$iterations",
                     elapsedMs = elapsedMs,
                     isSevere = true,
-                    screenshot = timeoutSnap,
                 )
-            } finally {
-                timeoutSnap?.close()
             }
         } finally {
             prevChangedModal?.close()
@@ -391,7 +422,11 @@ class Caster @Inject constructor(
 
     private fun openMasterSkillMenu() {
         val stripRegion = locations.battle.master.masterSkillStripRegion
-        val beforeStrip = runCatching { stripRegion.getPattern("master-skill-before") }.getOrNull()
+        val beforeStrip = runCatching {
+            api.withUninvalidatedSnap {
+                stripRegion.getPattern("master-skill-before")
+            }
+        }.getOrNull()
 
         locations.battle.master.masterSkillOpenClick.click()
 
@@ -469,20 +504,27 @@ class Caster @Inject constructor(
             }
 
             servantTracker.visionHook?.let { hook ->
-                val timeoutSnap = runCatching {
-                    useColor { locations.scriptArea.getPattern("battle-vision-master-menu-timeout") }
-                }.getOrNull()
-                try {
+                runCatching {
+                    useColor {
+                        api.withRegionPattern(locations.scriptArea, "battle-vision-master-menu-timeout") { timeoutSnap ->
+                            hook.onTraceEvent(
+                                category = "master_skill_menu",
+                                action = "timeout",
+                                detail = "maxWaitMs=$MASTER_MENU_MAX_WAIT_MS,iterations=$iterations",
+                                elapsedMs = elapsedMs,
+                                isSevere = true,
+                                screenshot = timeoutSnap,
+                            )
+                        }
+                    }
+                }.onFailure {
                     hook.onTraceEvent(
                         category = "master_skill_menu",
                         action = "timeout",
                         detail = "maxWaitMs=$MASTER_MENU_MAX_WAIT_MS,iterations=$iterations",
                         elapsedMs = elapsedMs,
                         isSevere = true,
-                        screenshot = timeoutSnap,
                     )
-                } finally {
-                    timeoutSnap?.close()
                 }
             }
         } finally {
@@ -506,7 +548,7 @@ class Caster @Inject constructor(
         }
         val hook = servantTracker.visionHook
         val configuredWaitMs = prefs.waitAfterOrderChange.inWholeMilliseconds
-        val willPollEarlyExit = hook != null && configuredWaitMs > ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS
+        val willPollEarlyExit = hook != null && hook.isOnnxRecognitionEnabled && configuredWaitMs > ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS
 
         val prevEntityId = servantTracker.resolveFrontlineEntityId(startingSlot)
         var prevIsSupport = false
@@ -514,15 +556,17 @@ class Caster @Inject constructor(
 
         try {
             if (willPollEarlyExit) {
-                // Capture both pre-swap Support badge and portrait in grayscale (OUTSIDE useColor)
-                // so post-swap polling compares identical grayscale modes.
-                useSameSnapIn {
-                    prevIsSupport = images[Images.ServantCheckSupport] in
-                        locations.battle.servantChangeSupportCheckRegion(startingSlot)
-                    beforePortrait = runCatching {
-                        locations.battle.servantChangeCheckRegion(startingSlot)
-                            .getPattern("order-change-before")
-                    }.getOrNull()
+                // Compare both portraits in the same color mode as the vision probe.
+                // A5b: reuse the un-invalidated color frame when zero input/wait occurred since previous capture.
+                useColor {
+                    api.useUninvalidatedSnap {
+                        prevIsSupport = images[Images.ServantCheckSupport] in
+                            locations.battle.servantChangeSupportCheckRegion(startingSlot)
+                        beforePortrait = runCatching {
+                            locations.battle.servantChangeCheckRegion(startingSlot)
+                                .getPattern("order-change-before")
+                        }.getOrNull()
+                    }
                 }
             }
 
@@ -549,14 +593,27 @@ class Caster @Inject constructor(
 
             val battleImg = images[Images.BattleScreen]
             val vanished = locations.battle.screenCheckRegion.waitVanish(battleImg, 2.seconds)
-            val returned = locations.battle.screenCheckRegion.exists(battleImg, 15.seconds)
+            // A5a: order-change animation lasts 3.5-5s; conservative initial wait skips guaranteed-miss polls.
+            val initialDelay = if (vanished) ORDER_CHANGE_RETURN_INITIAL_DELAY_MS.milliseconds else Duration.ZERO
+            val returned = api.existsAfterDelay(
+                region = locations.battle.screenCheckRegion,
+                image = battleImg,
+                timeout = 15.seconds,
+                initialDelay = initialDelay,
+            )
             val animPlayed = vanished && returned
 
-            if (hook == null || configuredWaitMs <= ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS) {
+            if (hook == null || !hook.isOnnxRecognitionEnabled || configuredWaitMs <= ORDER_CHANGE_EARLY_EXIT_MIN_WAIT_MS) {
                 // Extra wait for the lag introduced by Order change
                 prefs.waitAfterOrderChange.wait()
                 servantTracker.orderChanged(action.starting, action.sub)
                 lastCastConfirmedBattleScreen = false
+                telemetryHook?.onOrderChange(
+                    starting = action.starting,
+                    sub = action.sub,
+                    frontlineLocks = servantTracker.frontlineVisionLocks,
+                    supportFieldSlot = servantTracker.supportFieldSlot,
+                )
                 return
             }
 
@@ -589,24 +646,21 @@ class Caster @Inject constructor(
 
                     try {
                         val probeOk = runCatching {
-                            // Grayscale pass (matching prevIsSupport & beforePortrait captured outside useColor)
-                            useSameSnapIn {
-                                battleVisible = images[Images.BattleScreen] in locations.battle.screenCheckRegion
-                                if (battleVisible) {
-                                    currIsSupport = images[Images.ServantCheckSupport] in
-                                        locations.battle.servantChangeSupportCheckRegion(startingSlot)
-                                    servantExists = locations.battle.servantPresentRegion(startingSlot)
-                                        .exists(images[Images.ServantExist], similarity = 0.70)
-                                    currPortrait = runCatching {
-                                        locations.battle.servantChangeCheckRegion(startingSlot)
-                                            .getPattern("order-change-portrait")
-                                    }.getOrNull()
-                                }
-                            }
-                            if (battleVisible) {
-                                useColor {
-                                    locations.scriptArea.getPattern("battle-vision-order-change").use { screenshot ->
-                                        detected = hook.detectFrontline(screenshot)
+                            useColor {
+                                useSameSnapIn {
+                                    battleVisible = images[Images.BattleScreen] in locations.battle.screenCheckRegion
+                                    if (battleVisible) {
+                                        currIsSupport = images[Images.ServantCheckSupport] in
+                                            locations.battle.servantChangeSupportCheckRegion(startingSlot)
+                                        servantExists = locations.battle.servantPresentRegion(startingSlot)
+                                            .exists(images[Images.ServantExist], similarity = 0.70)
+                                        currPortrait = runCatching {
+                                            locations.battle.servantChangeCheckRegion(startingSlot)
+                                                .getPattern("order-change-portrait")
+                                        }.getOrNull()
+                                        api.withRegionPattern(locations.scriptArea, "battle-vision-order-change") { screenshot ->
+                                            detected = hook.detectFrontline(screenshot)
+                                        }
                                     }
                                 }
                             }
@@ -700,6 +754,12 @@ class Caster @Inject constructor(
                                     elapsedMs = elapsedMs,
                                     isSevere = false,
                                 )
+                                telemetryHook?.onOrderChange(
+                                    starting = action.starting,
+                                    sub = action.sub,
+                                    frontlineLocks = servantTracker.frontlineVisionLocks,
+                                    supportFieldSlot = servantTracker.supportFieldSlot,
+                                )
                                 return
                             }
                         } else {
@@ -729,24 +789,37 @@ class Caster @Inject constructor(
                 prevPortrait?.close()
             }
 
-            val timeoutSnap = runCatching {
-                useColor { locations.scriptArea.getPattern("battle-vision-order-change-timeout") }
-            }.getOrNull()
-            try {
+            runCatching {
+                useColor {
+                    api.withRegionPattern(locations.scriptArea, "battle-vision-order-change-timeout") { timeoutSnap ->
+                        hook.onTraceEvent(
+                            category = "order_change",
+                            action = "timeout",
+                            detail = "slot=$startingSlot,maxWaitMs=$maxWaitMs,iterations=$iterations",
+                            elapsedMs = elapsedMs,
+                            isSevere = true,
+                            screenshot = timeoutSnap,
+                        )
+                    }
+                }
+            }.onFailure {
                 hook.onTraceEvent(
                     category = "order_change",
                     action = "timeout",
                     detail = "slot=$startingSlot,maxWaitMs=$maxWaitMs,iterations=$iterations",
                     elapsedMs = elapsedMs,
                     isSevere = true,
-                    screenshot = timeoutSnap,
                 )
-            } finally {
-                timeoutSnap?.close()
             }
 
             servantTracker.orderChanged(action.starting, action.sub)
             lastCastConfirmedBattleScreen = false
+            telemetryHook?.onOrderChange(
+                starting = action.starting,
+                sub = action.sub,
+                frontlineLocks = servantTracker.frontlineVisionLocks,
+                supportFieldSlot = servantTracker.supportFieldSlot,
+            )
         } finally {
             beforePortrait?.close()
         }
@@ -763,6 +836,7 @@ class Caster @Inject constructor(
 
     fun use(np: CommandCard.NP) {
         locations.attack.clickLocation(np).click()
+        if (attackOrder.length < 3) attackOrder += np.autoSkillCode
 
         // click in top right to exit any cooldown/stun warning
         (locations.battle.extraInfoWindowCloseClick - Location(0, 400)).click()
@@ -770,6 +844,7 @@ class Caster @Inject constructor(
 
     fun use(card: CommandCard.Face) {
         locations.attack.clickLocation(card).click()
+        if (attackOrder.length < 3) attackOrder += '-'
     }
 
     companion object {
@@ -795,5 +870,8 @@ class Caster @Inject constructor(
         const val ORDER_CHANGE_PORTRAIT_CHANGED_SIMILARITY = 0.85
         const val ORDER_CHANGE_PORTRAIT_SETTLED_SIMILARITY = 0.94
         const val ORDER_CHANGE_SUPPORT_FLIP_CONSECUTIVE_POLLS = 2
+
+        const val ANIMATION_RETURN_INITIAL_DELAY_MS = 330L
+        const val ORDER_CHANGE_RETURN_INITIAL_DELAY_MS = 1800L
     }
 }

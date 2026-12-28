@@ -3,14 +3,16 @@ package io.github.fate_grand_automata.scripts.supportSelection
 import io.github.fate_grand_automata.scripts.IFgoAutomataApi
 import io.github.fate_grand_automata.scripts.Images
 import io.github.fate_grand_automata.scripts.entrypoints.AutoBattle
+import io.github.fate_grand_automata.scripts.modules.BattleRunPlanHolder
 import io.github.fate_grand_automata.scripts.prefs.ISupportPreferences
 import io.github.lib_automata.Region
 import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 
 @ScriptScope
-class PreferredSupportSelection @Inject constructor(
-    private val supportPrefs: ISupportPreferences,
+class PreferredSupportSelection private constructor(
+    private val planHolder: BattleRunPlanHolder?,
+    private val fallbackSupportPrefs: ISupportPreferences?,
     api: IFgoAutomataApi,
     private val boundsFinder: SupportBoundsFinder,
     private val friendChecker: SupportFriendChecker,
@@ -20,9 +22,51 @@ class PreferredSupportSelection @Inject constructor(
     private val friendSelection: FriendSelection,
 ) : SupportSelectionProvider,
     IFgoAutomataApi by api {
-    private val servants = supportPrefs.preferredServants
-    private val ces = supportPrefs.preferredCEs
-    private val friendNames = supportPrefs.friendNames
+    @Inject
+    constructor(
+        planHolder: BattleRunPlanHolder,
+        api: IFgoAutomataApi,
+        boundsFinder: SupportBoundsFinder,
+        friendChecker: SupportFriendChecker,
+        grandChecker: SupportSelectionGrandChecker,
+        servantSelection: ServantSelection,
+        ceSelection: CESelection,
+        friendSelection: FriendSelection,
+    ) : this(
+        planHolder = planHolder,
+        fallbackSupportPrefs = null,
+        api = api,
+        boundsFinder = boundsFinder,
+        friendChecker = friendChecker,
+        grandChecker = grandChecker,
+        servantSelection = servantSelection,
+        ceSelection = ceSelection,
+        friendSelection = friendSelection,
+    )
+
+    constructor(
+        supportPrefs: ISupportPreferences,
+        api: IFgoAutomataApi,
+        boundsFinder: SupportBoundsFinder,
+        friendChecker: SupportFriendChecker,
+        grandChecker: SupportSelectionGrandChecker,
+        servantSelection: ServantSelection,
+        ceSelection: CESelection,
+        friendSelection: FriendSelection,
+    ) : this(
+        planHolder = null,
+        fallbackSupportPrefs = supportPrefs,
+        api = api,
+        boundsFinder = boundsFinder,
+        friendChecker = friendChecker,
+        grandChecker = grandChecker,
+        servantSelection = servantSelection,
+        ceSelection = ceSelection,
+        friendSelection = friendSelection,
+    )
+
+    private val supportPrefs: ISupportPreferences
+        get() = planHolder?.current?.supportPrefs ?: fallbackSupportPrefs!!
 
     private data class ScrollBarState(
         val topScrollbar: Boolean = false,
@@ -37,18 +81,23 @@ class PreferredSupportSelection @Inject constructor(
     }
 
     override fun select(): SupportSelectionResult {
+        val activePrefs = supportPrefs
+        val servants = activePrefs.preferredServants
+        val ces = activePrefs.preferredCEs
+        val friendNames = activePrefs.friendNames
+
         if (servants.isEmpty() && ces.isEmpty()) {
             throw AutoBattle.BattleExitException(AutoBattle.ExitReason.SupportSelectionPreferredNotSet)
         }
 
         return useSameSnapIn {
-            if (supportPrefs.friendsOnly && !friendChecker.isFriend()) {
+            if (activePrefs.friendsOnly && !friendChecker.isFriend()) {
                 // no friends on screen, so there's no point in scrolling anymore
                 return@useSameSnapIn SupportSelectionResult.Refresh
             }
 
             val matched = boundsFinder.all()
-                .firstNotNullOfOrNull { isMatch(it) }
+                .firstNotNullOfOrNull { isMatch(it, activePrefs, servants, ces, friendNames) }
 
             if (matched != null) {
                 matched.click()
@@ -71,16 +120,22 @@ class PreferredSupportSelection @Inject constructor(
         )
     }
 
-    private fun isMatch(bounds: SupportBounds): Region? {
-        if (supportPrefs.friendsOnly && !friendChecker.isFriend(bounds)) {
+    private fun isMatch(
+        bounds: SupportBounds,
+        activePrefs: ISupportPreferences,
+        servants: List<String>,
+        ces: List<String>,
+        friendNames: List<String>,
+    ): Region? {
+        if (activePrefs.friendsOnly && !friendChecker.isFriend(bounds)) {
             return null
         }
 
         return if (
-            (!supportPrefs.grandServant || grandChecker.isGrand(bounds)) &&
+            (!activePrefs.grandServant || grandChecker.isGrand(bounds)) &&
             servantSelection.check(servants, bounds) &&
             ceSelection.check(ces, bounds) &&
-            (!supportPrefs.friendsOnly || friendSelection.check(friendNames, bounds))
+            (!activePrefs.friendsOnly || friendSelection.check(friendNames, bounds))
         ) {
             bounds.region
         } else {

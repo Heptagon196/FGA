@@ -5,12 +5,16 @@ import io.github.fate_grand_automata.scripts.Images
 import io.github.fate_grand_automata.scripts.ScriptLog
 import io.github.fate_grand_automata.scripts.prefs.IBattleConfig
 import io.github.lib_automata.dagger.ScriptScope
+import io.github.lib_automata.withUninvalidatedSnap
 import javax.inject.Inject
 import kotlin.math.absoluteValue
 import kotlin.time.Duration.Companion.seconds
 
 @ScriptScope
-class PartySelection @Inject constructor(api: IFgoAutomataApi, private val battleConfig: IBattleConfig) :
+class PartySelection @Inject constructor(
+    private val api: IFgoAutomataApi,
+    private val battleConfig: IBattleConfig,
+) :
     IFgoAutomataApi by api {
     private var partySelected = false
 
@@ -28,8 +32,10 @@ class PartySelection @Inject constructor(api: IFgoAutomataApi, private val battl
         val party = battleConfig.party
 
         if (!partySelected && party in locations.partySelectionArray.indices) {
-            val currentParty = locations.selectedPartyRegion
-                .find(images[Images.SelectedParty])
+            val currentParty = api.withUninvalidatedSnap {
+                locations.selectedPartyRegion
+                    .find(images[Images.SelectedParty])
+            }
                 ?.let { match ->
                     // Find party with min distance from center of matched region
                     locations.partySelectionArray.withIndex().minByOrNull {

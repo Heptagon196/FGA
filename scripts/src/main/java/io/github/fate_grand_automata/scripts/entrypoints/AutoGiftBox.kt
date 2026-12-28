@@ -53,26 +53,27 @@ class AutoGiftBox @Inject constructor(
         val scrollEndRegion = Region(100 + checkRegion.x, 1320, 320, 60)
         val receiveSelectedClick = Location(1890 + xpOffsetX, 750)
         val receiveEnabledRegion = Region(1755 + xpOffsetX, 410, 290, 60)
-        val receiveEnabledPattern = receiveEnabledRegion.getPattern()
-        do {
-            val picked = iteration(checkRegion, scrollEndRegion,
-                prefs.maxGoldEmberTotalCount - totalSelected.pickedGoldEmbers)
-            totalSelected += picked
+        receiveEnabledRegion.getPattern().use { receiveEnabledPattern ->
+            do {
+                val picked = iteration(checkRegion, scrollEndRegion,
+                    prefs.maxGoldEmberTotalCount - totalSelected.pickedGoldEmbers)
+                totalSelected += picked
 
-            if (picked.pickedStacks > 0) {
-                receiveSelectedClick.click()
-                while (true) {
-                    2.seconds.wait()
-                    if (connectionRetry.needsToRetry()) connectionRetry.retry() else break
+                if (picked.pickedStacks > 0) {
+                    receiveSelectedClick.click()
+                    while (true) {
+                        2.seconds.wait()
+                        if (connectionRetry.needsToRetry()) connectionRetry.retry() else break
+                    }
+                    receiveSelectedClick.click()
+                } else {
+                    break
                 }
-                receiveSelectedClick.click()
-            } else {
-                break
-            }
-        } while (
-            totalSelected.pickedGoldEmbers < prefs.maxGoldEmberTotalCount &&
-            receiveEnabledPattern in receiveEnabledRegion
-        )
+            } while (
+                totalSelected.pickedGoldEmbers < prefs.maxGoldEmberTotalCount &&
+                receiveEnabledPattern in receiveEnabledRegion
+            )
+        }
 
         throw ExitException(
             ExitReason.CannotSelectAnyMore(

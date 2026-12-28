@@ -21,17 +21,19 @@ class SupportSelectionLoop @Inject constructor(
         if (!refresher.waitForSupportScreenToLoad()) {
             return true
         }
-        // Delay to prevent early refresh in the first search
-        screen.delay(0.5.seconds)
+        // Delay to prevent early refresh after switching support class;
+        // when supportClass == None no tab click occurred and the list is already loaded (A7).
+        if (supportClassPicker.isClassSelectionNeeded()) {
+            screen.delay(0.5.seconds)
+        }
 
         var result: SupportSelectionResult? = null
         while (true) {
             // the no support found message can only appear on the first search or after each refresh
-            result = if (
-                (result == null || result == SupportSelectionResult.Refresh) &&
-                screen.noSupportsPresent()
-            ) {
-                SupportSelectionResult.Refresh
+            result = if (result == null || result == SupportSelectionResult.Refresh) {
+                screen.observeUninvalidated {
+                    if (screen.noSupportsPresent()) SupportSelectionResult.Refresh else provider.select()
+                }
             } else {
                 provider.select()
             }

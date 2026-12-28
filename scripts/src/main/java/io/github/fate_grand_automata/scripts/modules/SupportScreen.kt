@@ -5,11 +5,14 @@ import io.github.fate_grand_automata.scripts.Images
 import io.github.fate_grand_automata.scripts.enums.SupportClass
 import io.github.lib_automata.Swiper
 import io.github.lib_automata.dagger.ScriptScope
+import io.github.lib_automata.useUninvalidatedSnap
 import javax.inject.Inject
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 interface SupportScreen {
+    fun <T> observe(block: () -> T): T = block()
+    fun <T> observeUninvalidated(block: () -> T): T = observe(block)
     fun scrollDown()
     fun scrollToTop()
     fun click(supportClass: SupportClass)
@@ -23,9 +26,16 @@ interface SupportScreen {
 }
 
 @ScriptScope
-class RealSupportScreen @Inject constructor(api: IFgoAutomataApi, private val swipe: Swiper) :
+class RealSupportScreen @Inject constructor(
+    private val api: IFgoAutomataApi,
+    private val swipe: Swiper,
+) :
     IFgoAutomataApi by api,
     SupportScreen {
+    override fun <T> observe(block: () -> T) = useSameSnapIn(block)
+
+    override fun <T> observeUninvalidated(block: () -> T) = api.useUninvalidatedSnap(block)
+
     override fun scrollDown() {
         swipe(
             locations.support.listSwipeStart,

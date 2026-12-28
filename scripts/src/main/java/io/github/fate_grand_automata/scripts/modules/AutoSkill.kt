@@ -8,11 +8,38 @@ import io.github.lib_automata.dagger.ScriptScope
 import javax.inject.Inject
 
 @ScriptScope
-class AutoSkill @Inject constructor(
+class AutoSkill private constructor(
     api: IFgoAutomataApi,
-    private val skillCommand: AutoSkillCommand,
+    private val planHolder: BattleRunPlanHolder?,
+    private val fallbackSkillCommand: AutoSkillCommand?,
     private val caster: Caster,
 ) : IFgoAutomataApi by api {
+    @Inject
+    constructor(
+        api: IFgoAutomataApi,
+        planHolder: BattleRunPlanHolder,
+        caster: Caster,
+    ) : this(
+        api = api,
+        planHolder = planHolder,
+        fallbackSkillCommand = null,
+        caster = caster,
+    )
+
+    constructor(
+        api: IFgoAutomataApi,
+        skillCommand: AutoSkillCommand,
+        caster: Caster,
+    ) : this(
+        api = api,
+        planHolder = null,
+        fallbackSkillCommand = skillCommand,
+        caster = caster,
+    )
+
+    private val skillCommand: AutoSkillCommand
+        get() = planHolder?.current?.autoSkillCommand ?: fallbackSkillCommand!!
+
     private fun act(action: AutoSkillAction) = when (action) {
         is AutoSkillAction.Atk -> {}
         is AutoSkillAction.ServantSkill -> caster.castServantSkill(action.skill, action.targets)

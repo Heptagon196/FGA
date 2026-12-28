@@ -18,7 +18,7 @@ class SupportScreenRefresher @Inject constructor(
 ) {
     private var lastSupportRefreshTimestamp: TimeMark? = null
     private val supportRefreshThreshold = 10.seconds
-    private val refreshPollInterval = 0.5.seconds
+    private val refreshPollInterval = 1.4.seconds
 
     fun refreshSupportList() {
         waitUntilRefreshAvailable()
@@ -42,8 +42,11 @@ class SupportScreenRefresher @Inject constructor(
         messages.notify(ScriptNotify.SupportListUpdatingIn(toWait))
 
         val deadline = TimeSource.Monotonic.markNow() + toWait
-        while (deadline.hasNotPassedNow() && !screen.refreshAvailable()) {
-            screen.delay(refreshPollInterval)
+        while (deadline.hasNotPassedNow()) {
+            val remaining = -deadline.elapsedNow()
+            if (!remaining.isPositive()) break
+            screen.delay(minOf(refreshPollInterval, remaining))
+            if (deadline.hasPassedNow() || screen.refreshAvailable()) break
         }
     }
 
@@ -51,27 +54,37 @@ class SupportScreenRefresher @Inject constructor(
         lastSupportRefreshTimestamp = TimeSource.Monotonic.markNow()
     }
 
+    private enum class ListState { Retry, Dialog, Ready, Loading }
+
     private fun waitTillListLoads(): Boolean {
         var consecutiveDialogChecks = 0
         try {
             while (true) {
-                when {
-                    connectionRetry.needsToRetry() -> {
+                val state = screen.observeUninvalidated {
+                    when {
+                        connectionRetry.needsToRetry() -> ListState.Retry
+                        screen.isAnyDialogOpen() -> ListState.Dialog
+                        screen.isListLoaded() -> ListState.Ready
+                        else -> ListState.Loading
+                    }
+                }
+                when (state) {
+                    ListState.Retry -> {
                         consecutiveDialogChecks = 0
                         connectionRetry.retry()
                     }
 
                     // wait for dialogs to close; if SupportExtra stays absent continuously (e.g. transitioned into Battle), exit safely.
-                    screen.isAnyDialogOpen() -> {
+                    ListState.Dialog -> {
                         if (++consecutiveDialogChecks >= 8) {
                             return false
                         }
                         screen.delay(1.seconds)
                     }
 
-                    screen.isListLoaded() -> return true
+                    ListState.Ready -> return true
 
-                    else -> consecutiveDialogChecks = 0
+                    ListState.Loading -> consecutiveDialogChecks = 0
                 }
 
                 screen.delay(100.milliseconds)

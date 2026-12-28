@@ -10,7 +10,9 @@ import io.github.fate_grand_automata.scripts.models.Skill
 import io.github.fate_grand_automata.scripts.models.TeamSlot
 import io.github.fate_grand_automata.scripts.models.battle.BattleState
 import io.github.fate_grand_automata.scripts.prefs.IBattleConfig
+import io.github.lib_automata.SnapshotAutomataApi
 import io.github.lib_automata.dagger.ScriptScope
+import io.github.lib_automata.withRegionPattern
 import javax.inject.Inject
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -31,11 +33,12 @@ interface BattleTurnHook {
 }
 
 @ScriptScope
-class Battle @Inject constructor(
-    api: IFgoAutomataApi,
+class Battle private constructor(
+    private val api: IFgoAutomataApi,
     private val servantTracker: ServantTracker,
     private val state: BattleState,
-    private val battleConfig: IBattleConfig,
+    private val planHolder: BattleRunPlanHolder?,
+    private val fallbackBattleConfig: IBattleConfig?,
     private val autoSkill: AutoSkill,
     private val caster: Caster,
     private val card: Card,
@@ -44,7 +47,71 @@ class Battle @Inject constructor(
     private val stageTracker: StageTracker,
     private val autoChooseTarget: AutoChooseTarget,
 ) : IFgoAutomataApi by api {
+    @Inject
+    constructor(
+        api: IFgoAutomataApi,
+        servantTracker: ServantTracker,
+        state: BattleState,
+        planHolder: BattleRunPlanHolder,
+        autoSkill: AutoSkill,
+        caster: Caster,
+        card: Card,
+        skillSpam: SkillSpam,
+        shuffleChecker: ShuffleChecker,
+        stageTracker: StageTracker,
+        autoChooseTarget: AutoChooseTarget,
+    ) : this(
+        api = api,
+        servantTracker = servantTracker,
+        state = state,
+        planHolder = planHolder,
+        fallbackBattleConfig = null,
+        autoSkill = autoSkill,
+        caster = caster,
+        card = card,
+        skillSpam = skillSpam,
+        shuffleChecker = shuffleChecker,
+        stageTracker = stageTracker,
+        autoChooseTarget = autoChooseTarget,
+    )
+
+    constructor(
+        api: IFgoAutomataApi,
+        servantTracker: ServantTracker,
+        state: BattleState,
+        battleConfig: IBattleConfig,
+        autoSkill: AutoSkill,
+        caster: Caster,
+        card: Card,
+        skillSpam: SkillSpam,
+        shuffleChecker: ShuffleChecker,
+        stageTracker: StageTracker,
+        autoChooseTarget: AutoChooseTarget,
+    ) : this(
+        api = api,
+        servantTracker = servantTracker,
+        state = state,
+        planHolder = null,
+        fallbackBattleConfig = battleConfig,
+        autoSkill = autoSkill,
+        caster = caster,
+        card = card,
+        skillSpam = skillSpam,
+        shuffleChecker = shuffleChecker,
+        stageTracker = stageTracker,
+        autoChooseTarget = autoChooseTarget,
+    )
+
+    private val battleConfig: IBattleConfig
+        get() = planHolder?.current?.battleConfig ?: fallbackBattleConfig!!
+
     var turnHook: BattleTurnHook? = null
+
+    var telemetryHook: BattleTelemetryHook? = null
+
+    var beforeRunLimitCheckHook: ((completedRuns: Int, isRepeat: Boolean) -> Unit)? = null
+
+    internal val attackOrder get() = caster.attackOrder
 
     init {
         prefs.stopAfterThisRun = false
@@ -53,7 +120,7 @@ class Battle @Inject constructor(
         resetState()
     }
 
-    fun resetState() {
+    fun resetState(isRepeat: Boolean = false) {
         // Don't increment no. of runs if we're just clicking on quest again and again
         // This can happen due to lags introduced during some events
         if (state.stage != -1) {
@@ -64,12 +131,15 @@ class Battle @Inject constructor(
             prefs.updateCompletedRuns(state.runs)
 
             turnHook?.onBattleReset(state.runs)
+            telemetryHook?.onBattleReset(state.runs)
         }
 
         if (prefs.stopAfterThisRun) {
             prefs.stopAfterThisRun = false
             throw AutoBattle.BattleExitException(AutoBattle.ExitReason.StopAfterThisRun)
         }
+
+        beforeRunLimitCheckHook?.invoke(state.runs, isRepeat)
 
         if (prefs.selectedServerConfigPref.shouldLimitRuns && state.runs >= prefs.selectedServerConfigPref.limitRuns) {
             throw AutoBattle.BattleExitException(AutoBattle.ExitReason.LimitRuns(state.runs))
@@ -106,7 +176,7 @@ class Battle @Inject constructor(
         var elapsedMs = CARD_EARLY_EXIT_MIN_WAIT_MS
 
         val checkSelectionBack = images.hasServerImage(Images.CardSelectionBack)
-        val requireResolvedServants = !prefs.skipServantFaceCardCheck &&
+        val requireResolvedServants = !servantTracker.isServantFaceCardCheckSkipped &&
             servantTracker.frontlineVisionLocks.isNotEmpty()
         val maxIterations = maxOf(
             CARD_EARLY_EXIT_MAX_ITERATIONS,
@@ -115,25 +185,28 @@ class Battle @Inject constructor(
         var iterations = 0
         while (iterations < maxIterations) {
             iterations++
-            val visuallySettled = runCatching {
-                useColor {
-                    useSameSnapIn {
+            val parsed = useColor {
+                useSameSnapIn {
+                    val settled = runCatching {
                         val backVisible = !checkSelectionBack ||
                             locations.attack.selectionBackRegion.exists(images[Images.CardSelectionBack])
                         if (!backVisible) {
                             false
                         } else {
-                            locations.scriptArea.getPattern("battle-vision-cards-settled").use { screenshot ->
+                            api.withRegionPattern(locations.scriptArea, "battle-vision-cards-settled") { screenshot ->
                                 hook.areBigCardsVisuallySettled(screenshot)
                             }
                         }
+                    }.getOrDefault(false)
+                    if (settled) {
+                        servantTracker.clearAttackCardCache()
+                        card.readCommandCards()
+                    } else {
+                        null
                     }
                 }
-            }.getOrDefault(false)
-
-            if (visuallySettled) {
-                servantTracker.clearAttackCardCache()
-                val parsed = card.readCommandCards()
+            }
+            if (parsed != null) {
                 val allTypesKnown = parsed.size == 5 &&
                     parsed.all { it.isStunned || it.type != CardTypeEnum.Unknown }
                 val hasAmbiguousDuplicate = parsed.any { it.isAmbiguousDuplicate }
@@ -175,28 +248,39 @@ class Battle @Inject constructor(
             elapsedMs += finalRemainingMs
         }
 
-        // Never return a stale partial frame on timeout: emit severe trace + clear cached NPs and capture a fresh final parse.
+        // Never return a stale partial frame on timeout: emit severe trace + clear cached NPs
+        // and capture the final parse on ONE shared color snapshot (A3, zero double-capture).
         val wallElapsedMs = ((System.nanoTime() - wallStartNs) / 1_000_000L).coerceAtLeast(0L)
-        val timeoutSnap = runCatching {
-            useColor { locations.scriptArea.getPattern("battle-vision-cards-timeout") }
-        }.getOrNull()
-        try {
-            hook.onTraceEvent(
-                category = "attack_cards",
-                action = "timeout",
-                detail = "maxWaitMs=$maxWaitMs,wallBudgetMs=$wallBudgetMs,wallMs=$wallElapsedMs,iterations=$iterations",
-                elapsedMs = elapsedMs,
-                isSevere = true,
-                screenshot = timeoutSnap,
-            )
-        } finally {
-            timeoutSnap?.close()
+        return useColor {
+            useSameSnapIn {
+                runCatching {
+                    api.withRegionPattern(locations.scriptArea, "battle-vision-cards-timeout") { timeoutSnap ->
+                        hook.onTraceEvent(
+                            category = "attack_cards",
+                            action = "timeout",
+                            detail = "maxWaitMs=$maxWaitMs,wallBudgetMs=$wallBudgetMs,wallMs=$wallElapsedMs,iterations=$iterations",
+                            elapsedMs = elapsedMs,
+                            isSevere = true,
+                            screenshot = timeoutSnap,
+                        )
+                    }
+                }.onFailure {
+                    hook.onTraceEvent(
+                        category = "attack_cards",
+                        action = "timeout",
+                        detail = "maxWaitMs=$maxWaitMs,wallBudgetMs=$wallBudgetMs,wallMs=$wallElapsedMs,iterations=$iterations",
+                        elapsedMs = elapsedMs,
+                        isSevere = true,
+                    )
+                }
+                servantTracker.clearAttackCardCache()
+                card.readCommandCards()
+            }
         }
-        servantTracker.clearAttackCardCache()
-        return card.readCommandCards()
     }
 
     fun performBattle() {
+        caster.attackOrder = ""
         prefs.waitBeforeTurn.wait()
 
         onTurnStarted()
@@ -206,6 +290,13 @@ class Battle @Inject constructor(
         }
 
         servantTracker.beginTurn()
+
+        telemetryHook?.onTurnStarted(
+            stage = state.stage,
+            turn = state.turn,
+            frontlineLocks = servantTracker.frontlineVisionLocks,
+            supportFieldSlot = servantTracker.supportFieldSlot,
+        )
 
         when (turnHook?.tryPerformTurn(state.stage, state.turn)) {
             BattleTurnHookResult.Handled -> {
@@ -257,13 +348,25 @@ class Battle @Inject constructor(
         return clickAttack()
     }
 
-    private fun onTurnStarted() = useSameSnapIn {
-        stageTracker.checkCurrentStage()
+    private fun onTurnStarted() {
+        val runTurnStart = {
+            useSameSnapIn {
+                stageTracker.checkCurrentStage()
 
-        state.nextTurn()
+                state.nextTurn()
 
-        if (battleConfig.autoChooseTarget) {
-            autoChooseTarget.choose()
+                if (battleConfig.autoChooseTarget) {
+                    autoChooseTarget.choose()
+                }
+            }
+        }
+        // When ONNX vision is active and no raid turn delay will immediately invalidate the frame,
+        // take the turn-start snapshot in color so ServantTracker.beginTurn() (and any turnHook
+        // observation / initial Caster baseline) can reuse it with zero extra captures (A4).
+        if (api is SnapshotAutomataApi && servantTracker.visionHook?.isOnnxRecognitionEnabled == true && !battleConfig.addRaidTurnDelay) {
+            useColor(runTurnStart)
+        } else {
+            runTurnStart()
         }
     }
 

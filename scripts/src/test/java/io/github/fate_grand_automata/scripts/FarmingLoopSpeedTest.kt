@@ -54,12 +54,14 @@ class FarmingLoopSpeedTest {
 
     private fun fakeLabeledPattern(
         label: String,
+        isBlack: Boolean = false,
         onClose: () -> Unit = {},
     ): Pattern {
         val pattern = mockk<Pattern>(relaxed = true)
         every { pattern.width } returns 150
         every { pattern.height } returns 60
         every { pattern.tag } returns label
+        every { pattern.isBlack() } returns isBlack
         every { pattern.findBestMatch(any(), any()) } answers {
             val other = firstArg<Pattern>()
             if (other.tag == label) Match(Region(0, 0, 150, 60), 0.99) else null
@@ -71,6 +73,7 @@ class FarmingLoopSpeedTest {
     private fun buildApi(
         stats: ApiStats = ApiStats(),
         onExists: (Region, Pattern) -> Boolean = { _, _ -> false },
+        onIsBlack: (Region) -> Boolean = { false },
         onClick: (Location, Int) -> Unit = { _, _ -> },
         onWait: (Long, Boolean) -> Unit = { _, _ -> },
         onGetPattern: (Region, String) -> Pattern = { _, _ -> mockk(relaxed = true) },
@@ -83,6 +86,7 @@ class FarmingLoopSpeedTest {
         every { base.locations.staminaOkClick } returns Location(30, 30)
         every { base.locations.staminaOkRegion } returns Region(540, 530, 150, 60)
         every { base.locations.menuStartQuestClick } returns Location(120, 120)
+        every { base.locations.battle.battleSafeMiddleOfScreenClick } returns Location(640, 275)
         every { base.locations.locate(RefillResourceEnum.Gold) } returns listOf(Location(10, 10), Location(20, 20))
         every { base.locations.locate(RefillResourceEnum.Copper) } returns listOf(Location(10, 520), Location(20, 490))
         every { base.locations.locate(RefillResourceEnum.SQ) } returns listOf(Location(10, 150), Location(20, 173))
@@ -142,6 +146,8 @@ class FarmingLoopSpeedTest {
                 stats.existsCalls++
                 return onExists(this, image)
             }
+
+            override fun Region.isBlack(): Boolean = onIsBlack(this)
 
             override fun Region.findAll(pattern: Pattern, similarity: Double?): List<Match> =
                 if (exists(pattern, similarity = similarity)) listOf(Match(this, 1.0)) else emptyList()
@@ -250,7 +256,7 @@ class FarmingLoopSpeedTest {
         )
         assertTrue(stats.applyMultiplierFlags.all { it }, "All waits must honor waitMultiplier")
 
-        // Case 2: Static/blank frame (OK modal never changes, Support never appears) ->
+        // Case 2: Blank solid-black frame (e.g. headless synthetic test frame; OK modal never changes, Support never appears) ->
         // caps cleanly at 2000ms + 5000ms = 7000ms with <= 3 pre-OK captures (beforeOk + 2 probes) and <= 3 post-OK probes!
         val slowStats = ApiStats()
         var postOkChecks = 0
@@ -270,7 +276,7 @@ class FarmingLoopSpeedTest {
             },
             onGetPattern = { _, _ ->
                 slowOpenPatterns++
-                fakeLabeledPattern("static-frame") { slowOpenPatterns-- }
+                fakeLabeledPattern("static-frame", isBlack = true) { slowOpenPatterns-- }
             },
         )
         every { slowApi.prefs.selectedServerConfigPref.resources } returns listOf(RefillResourceEnum.Gold)
@@ -506,6 +512,7 @@ class FarmingLoopSpeedTest {
         var supportVisible = false
         var selectedPartyVisible = true
         var battleIdle = true
+        var scriptAreaIsBlack = false
         lateinit var api: IFgoAutomataApi
         api = buildApi(
             stats = stats,
@@ -516,6 +523,7 @@ class FarmingLoopSpeedTest {
                     else -> false
                 }
             },
+            onIsBlack = { region -> region == api.locations.scriptArea && scriptAreaIsBlack },
         )
         val battle = mockk<Battle>(relaxed = true)
         every { battle.isIdle() } answers { battleIdle }
@@ -545,13 +553,15 @@ class FarmingLoopSpeedTest {
         )
         assertTrue(traces.none { it.isSevere })
 
-        // 2. First run (!isContinuing) blank/slow screen: 6000 + 2000 + 8000 = 16000ms, <= 5 + 6 = 11 snaps
+        // 2. First run (!isContinuing) blank/slow screen: 6000 + 2000 + 16000 = 24000ms, <= 5 + 6 + 1 = 12 snaps
         stats.waitedMs.clear()
         stats.snapCount = 0
         traces.clear()
         selectedPartyVisible = false
         battleIdle = false
+        scriptAreaIsBlack = true
         autoBattle.support()
+        scriptAreaIsBlack = false
         assertEquals(
             AutoBattle.FIRST_RUN_PARTY_MAX_WAIT_MS + 2000L + AutoBattle.FIRST_RUN_BATTLE_LOAD_MAX_WAIT_MS,
             stats.waitedMs.sum(),
@@ -876,5 +886,146 @@ class FarmingLoopSpeedTest {
             traces.any { it.action == "first_run_party_aborted" && it.isSevere },
             "Aborting startQuest when stuck on SupportScreen must emit severe trace",
         )
+    }
+
+    @Test
+    fun `first-run battle entry taps safe middle every 500ms during opening cutscene until Attack appears and skips pitch-black or party frames`() {
+        val stats = ApiStats()
+        val clicks = mutableListOf<Location>()
+        var selectedPartyVisible = true
+        var battleIdle = false
+        var scriptAreaIsBlack = false
+        var battleLoadSnaps = 0
+
+        lateinit var api: IFgoAutomataApi
+        api = buildApi(
+            stats = stats,
+            onExists = { region, img ->
+                when {
+                    region == api.locations.selectedPartyRegion && img === api.images[Images.SelectedParty] -> selectedPartyVisible
+                    else -> false
+                }
+            },
+            onIsBlack = { region -> region == api.locations.scriptArea && scriptAreaIsBlack },
+            onClick = { loc, times ->
+                repeat(times) { clicks += loc }
+                if (loc == api.locations.menuStartQuestClick) {
+                    // Left Party Confirm; opening cutscene begins after Start Quest click.
+                    selectedPartyVisible = false
+                }
+            },
+        )
+        val battle = mockk<Battle>(relaxed = true)
+        every { battle.isIdle() } answers {
+            if (!selectedPartyVisible) {
+                battleLoadSnaps++
+                // Snap 1: pitch-black loading fade (no tap)
+                // Snaps 2..4: non-black opening cutscene (3 taps at 500ms interval)
+                // Snap 5: Attack button visible -> stop tapping immediately!
+                scriptAreaIsBlack = battleLoadSnaps == 1
+                battleIdle = battleLoadSnaps >= 5
+            }
+            battleIdle
+        }
+
+        val autoBattle = buildAutoBattle(api, battle = battle)
+        autoBattle.isContinuing = false
+        autoBattle.support()
+
+        val safeTap = api.locations.battle.battleSafeMiddleOfScreenClick
+        val openingTaps = clicks.filter { it == safeTap }
+        assertEquals(3, openingTaps.size, "Expected 3 opening-cutscene taps on non-black frames before Attack appeared; clicks=$clicks")
+        assertFalse(autoBattle.awaitingBattleEntry, "awaitingBattleEntry must clear once Attack button appears")
+        // Verify 500ms tap cadence on the 3 non-black steps inside waitForFirstRunBattleLoad
+        val tapStepWaits = stats.waitedMs.takeLast(3)
+        assertEquals(listOf(500L, 500L, 500L), tapStepWaits, "Opening cutscene taps must use 500ms interval")
+
+        // Guard: if SelectedParty is still visible during waitForFirstRunBattleLoad, never tap safe middle!
+        val partyClicks = mutableListOf<Location>()
+        lateinit var guardedApi: IFgoAutomataApi
+        guardedApi = buildApi(
+            onExists = { region, img ->
+                region == guardedApi.locations.selectedPartyRegion && img === guardedApi.images[Images.SelectedParty]
+            },
+            onIsBlack = { false },
+            onClick = { loc, times -> repeat(times) { partyClicks += loc } },
+        )
+        val guardedBattle = mockk<Battle>(relaxed = true)
+        every { guardedBattle.isIdle() } returns false
+        val guardedAutoBattle = buildAutoBattle(guardedApi, battle = guardedBattle)
+        guardedAutoBattle.isContinuing = false
+        guardedAutoBattle.support()
+        assertTrue(
+            guardedApi.locations.battle.battleSafeMiddleOfScreenClick !in partyClicks,
+            "Must never tap safe middle while SelectedParty is still visible; clicks=$partyClicks",
+        )
+    }
+
+    @Test
+    fun `repeat-run battle entry taps safe middle during loop until Attack appears, respects safety cap, and skips stuck support`() {
+        val clicks = mutableListOf<Location>()
+        var supportVisible = false
+        var battleIdle = false
+        var scriptAreaIsBlack = false
+        var fakeClockMs = 10_000L
+
+        lateinit var api: IFgoAutomataApi
+        api = buildApi(
+            onExists = { region, img ->
+                region == api.locations.support.screenCheckRegion &&
+                    img === api.images[Images.SupportScreen] &&
+                    supportVisible
+            },
+            onIsBlack = { region -> region == api.locations.scriptArea && scriptAreaIsBlack },
+            onClick = { loc, times -> repeat(times) { clicks += loc } },
+        )
+        val battle = mockk<Battle>(relaxed = true)
+        every { battle.isIdle() } answers { battleIdle }
+        val autoBattle = buildAutoBattle(api, battle = battle)
+        autoBattle.clockMillis = { fakeClockMs }
+
+        // 1. Repeat run where Support fades -> arms awaitingBattleEntry
+        autoBattle.isContinuing = true
+        supportVisible = false
+        autoBattle.support()
+        assertTrue(autoBattle.awaitingBattleEntry, "Repeat-run support fade must arm awaitingBattleEntry")
+
+        // Pitch-black loading poll -> no tap
+        scriptAreaIsBlack = true
+        assertFalse(autoBattle.pollScreensOnce())
+        assertTrue(clicks.isEmpty(), "Pitch-black loading frame must not be tapped")
+
+        // Non-black opening cutscene polls -> taps safe middle on each poll without claiming screen progress
+        scriptAreaIsBlack = false
+        fakeClockMs += 500L
+        assertFalse(autoBattle.pollScreensOnce())
+        fakeClockMs += 500L
+        assertFalse(autoBattle.pollScreensOnce())
+        val safeTap = api.locations.battle.battleSafeMiddleOfScreenClick
+        assertEquals(listOf(safeTap, safeTap), clicks)
+
+        // Attack button appears -> performs battle, clears awaitingBattleEntry, and adds zero extra opening tap
+        battleIdle = true
+        fakeClockMs += 500L
+        assertTrue(autoBattle.pollScreensOnce())
+        assertFalse(autoBattle.awaitingBattleEntry)
+        assertEquals(2, clicks.size)
+        verify(exactly = 1) { battle.performBattle() }
+
+        // 2. Safety window expiry (30s) stops tapping automatically on an unknown screen
+        clicks.clear()
+        battleIdle = false
+        supportVisible = false
+        autoBattle.support()
+        assertTrue(autoBattle.awaitingBattleEntry)
+        fakeClockMs += AutoBattle.BATTLE_ENTRY_TAP_MAX_WINDOW_MS + 1L
+        assertFalse(autoBattle.pollScreensOnce())
+        assertFalse(autoBattle.awaitingBattleEntry, "awaitingBattleEntry must expire after safety window")
+        assertTrue(clicks.isEmpty())
+
+        // 3. Repeat run where Support NEVER fades -> must NOT arm awaitingBattleEntry
+        supportVisible = true
+        autoBattle.support()
+        assertFalse(autoBattle.awaitingBattleEntry, "Stuck Support screen must not arm awaitingBattleEntry")
     }
 }
